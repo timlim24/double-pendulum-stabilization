@@ -1,0 +1,333 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{Swing-Up and Balance of an Inverted Pendulum on an ESP32 Stepper Testbench: Hardware, System Identification, and Control}
+
+\author{
+\IEEEauthorblockN{Tymur Omelianchuk}
+\IEEEauthorblockA{\textit{Faculty of Applied Sciences} \\
+\textit{Ukrainian Catholic University}\\
+Lviv, Ukraine \\
+t.omelianchuk.pn@ucu.edu.ua}
+\and
+\IEEEauthorblockN{Severyn Konoval}
+\IEEEauthorblockA{\textit{Faculty of Applied Sciences} \\
+\textit{Ukrainian Catholic University}\\
+Lviv, Ukraine \\
+s.konoval.pn@ucu.edu.ua}
+\and
+\IEEEauthorblockN{Oleksandr Oksentiuk}
+\IEEEauthorblockA{\textit{Faculty of Applied Sciences} \\
+\textit{Ukrainian Catholic University}\\
+Lviv, Ukraine \\
+oksentiuk.pn@ucu.edu.ua}
+\and
+\IEEEauthorblockN{Olesia Arlamovska}
+\IEEEauthorblockA{\textit{Faculty of Applied Sciences} \\
+\textit{Ukrainian Catholic University}\\
+Lviv, Ukraine \\
+arlamovska.pn@ucu.edu.ua}
+\and
+\IEEEauthorblockN{Ivan Shevtsov}
+\IEEEauthorblockA{\textit{Project Mentor} \\
+\textit{Staff Embedded Engineer}\\
+\textit{Samsung R\&D Institute Ukraine}\\
+Lviv, Ukraine}
+}
+
+\maketitle
+
+\begin{abstract}
+We present a physical cart-pole testbench that autonomously swings a pendulum up from rest and balances it upright. The cart is driven by a stepper motor on a 0.845~m rail and controlled by an ESP32 at 500~Hz. All control logic lives in one C file that runs unchanged on the microcontroller and inside a PC simulator, so the simulator executes exactly the firmware code. The pendulum model is measured on the bench by an automatic system identification (SysID) routine: after fitting, the model reproduces the measured pendulum angle within 0.06--0.09$^\circ$~RMS, below the 0.15$^\circ$ resolution of the encoder, and predicts a test motion it was not fitted on within 0.09$^\circ$. Swing-up uses a smooth trajectory computed offline (acceleration $\le$3~m/s$^2$, speed $\le$0.4~m/s) followed in real time by a time-varying LQR, after which a standard LQR holds the pendulum upright. The bench performs autonomous swing-up and balance. In software-in-the-loop tests the firmware succeeds in all nine scenarios with deliberately wrong models (frequency, drive gain, delay, friction, belt backlash) without touching the end stops.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Inverted pendulum, ESP32, stepper motor, system identification, LQR, TVLQR, digital twin.
+\end{IEEEkeywords}
+
+% =============================================================================
+\section{Introduction}
+An inverted pendulum on a cart is a classic control benchmark: a single motor that moves the cart left and right has to keep an unstable rod upright~\cite{ref_astrom, ref_brunton}. On our rig a small tilt doubles every 0.12~s when nobody controls it, so the controller must react within milliseconds.
+
+This report describes the final system: the testbench hardware, the software, the pendulum model and how it is measured, the controllers, and the results. The system consists of:
+\begin{enumerate}
+    \item A working physical testbench (ESP32, stepper motor, optical encoder, limit switches) with calibrated rail geometry.
+    \item One C control core used both by the firmware and by the PC tools, which turns the simulator into a ``digital twin'' of the firmware.
+    \item Automatic on-bench system identification that matches the real pendulum to below one encoder count.
+    \item Autonomous swing-up and balance on hardware: an offline-optimized trajectory, a time-varying LQR that follows it, and an LQR for balancing.
+    \item A self-test that checks the firmware against nine wrong-model scenarios before every flash.
+\end{enumerate}
+The source code and documentation are available in the project repository~\cite{ref_git}.
+
+% =============================================================================
+\section{Testbench Hardware}
+
+\subsection{Components and Wiring}
+Fig.~\ref{fig:hardware} shows how the parts are connected and Table~\ref{tab:hw} lists them. A NEMA~17 stepper motor (KS~42BYGHW811, 1.8$^\circ$/step) moves the cart through a toothed belt; it is powered by a TB6560 driver from a 24~V bench supply. The pendulum angle is measured by an LPD3806 optical encoder with 600 pulses per revolution; counting all four signal edges gives 2400 counts per revolution, i.e.\ 0.15$^\circ$ per count. Two limit switches (active-LOW, powered from 3.3~V) mark the ends of the rail. An ESP32 runs all control and talks to a PC over USB.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_hardware.pdf}
+\caption{Testbench hardware and signal connections.}
+\label{fig:hardware}
+\end{figure*}
+
+\begin{table}[t]
+\caption{Hardware and ESP32 Pin Assignment}
+\label{tab:hw}
+\centering
+\footnotesize
+\begin{tabular}{p{2.0cm}p{5.6cm}}
+\toprule
+\textbf{Part} & \textbf{Details} \\
+\midrule
+Controller & ESP32, dual core, 160~MHz, ESP-IDF + FreeRTOS \\
+Motor & NEMA 17, KS 42BYGHW811, 1.8$^\circ$/step \\
+Driver & TB6560; STEP/DIR/EN on GPIO 18/19/21 \\
+Encoder & LPD3806, 2400 counts/rev; A/B on GPIO 16/17 (open-collector outputs) \\
+Limit switches & Left/right on GPIO 32/33, 0~V when pressed \\
+Power & 24~V bench supply for the driver, USB for the ESP32 \\
+Rail & 84.5~cm between switches, cart 4.6~cm wide $\Rightarrow$ 79.9~cm of travel ($\pm$39.95~cm from center) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Rail Calibration}
+A separate calibration program homes the cart on the left switch in two stages (fast approach, back off 750 steps, slow touch) and then drives across the whole rail in both directions while counting the steps it sends. On the testbench the two passes took 42\,098 and 42\,124 steps (a 0.06\% difference). Dividing their mean by the 0.799~m travel gives 52\,704.6~steps/m, i.e.\ about 19~$\mu$m per step. This number is used by all other software.
+
+% =============================================================================
+\section{Software Architecture}
+
+\subsection{Three Firmware Projects}
+The firmware is written with ESP-IDF~\cite{ref_espidf}, the ESP32 vendor framework, and consists of three projects that share one configuration header (\texttt{cart\_pole\_config.h}):
+\begin{itemize}
+    \item \texttt{esp32\_hardware\_test}: checks the encoder and switches and moves the cart back and forth at 0.10~m/s with smooth 80~ms ramps.
+    \item \texttt{esp32\_step\_calibration}: the rail calibration described above.
+    \item \texttt{esp32\_cart\_pole}: the main firmware.
+\end{itemize}
+
+\subsection{Use of ESP32 Hardware Blocks}
+\begin{itemize}
+    \item \textbf{Step pulses (LEDC).} The step signal is produced by the ESP32 PWM hardware, so the processor does not spend time on each step. The frequency is the cart speed times 52\,704.6~steps/m, limited to 100~Hz--36~kHz (about 2~mm/s to 0.68~m/s).
+    \item \textbf{Step counting (PCNT).} A hardware pulse counter counts the step pulses actually sent to the driver, using the direction pin to count up or down. The cart position is taken from this counter, not from the commanded speed, so rounding of the step frequency cannot make the position drift. Whenever the cart touches a limit switch, the position is reset to the known switch position.
+    \item \textbf{Encoder counting (PCNT).} A second counter decodes the encoder with a 10~$\mu$s noise filter and keeps counting correctly across counter overflows.
+    \item \textbf{Two cores.} Core~1 runs only the control loop, at 500~Hz with the highest priority and without any printing. Core~0 handles the serial commands, event messages, telemetry at 10~Hz and the upload of SysID data.
+\end{itemize}
+Limit switch signals are debounced (a change is accepted only after 4 equal samples, i.e.\ 8~ms).
+
+\subsection{One Control Core for Firmware and Simulation}
+All control logic is in one C file, \texttt{common/controller.c} (Fig.~\ref{fig:arch}). The ESP32 calls it every 2~ms with the sensor readings and gets back the cart speed to command. On the PC, Python loads the same file through \texttt{ctypes} together with a model of the bench (\texttt{plant\_sim.c}). The model includes what matters on the real bench: the 100~Hz minimum step rate, integer step frequencies, drive delay, encoder counts, the rail ends, and optional belt backlash. Therefore a fix tested in the simulator is exactly the code that runs on the ESP32.
+
+On top of this core the project provides:
+\begin{itemize}
+    \item \texttt{cli\_control.py}: control panel for the real bench (S swing-up, X stop, H home, C set center, I SysID).
+    \item \texttt{sim\_pygame.py}: interactive simulator with the same keys, disturbance kicks and model-mismatch switch.
+    \item \texttt{virtual\_stand.py}: a virtual serial port that behaves like the ESP32, so the PC tools can be tested without hardware.
+    \item \texttt{selftest.py}: the automatic test of Section~\ref{sec:results}.
+    \item \texttt{sys\_id.py}, \texttt{params.py}, \texttt{mpc\_generator.py}: model identification and generation of the controller gains and the swing-up trajectory as C headers.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{fig_architecture.pdf}
+\caption{One C control core runs on the ESP32 and in all PC tools.}
+\label{fig:arch}
+\end{figure*}
+
+% =============================================================================
+\section{Pendulum Model}
+A stepper motor moves exactly by the commanded number of steps as long as it has enough torque. We therefore treat the cart \emph{acceleration} $a$ as the input. Cart mass and motor force are then not needed; only the pendulum's response to the cart motion has to be modeled. With $\theta$ the pendulum angle measured from the upright position:
+\begin{equation}
+\ddot{\theta} = \underbrace{\omega_0^2 \sin\theta}_{\text{gravity}} + \underbrace{\gamma\, a \cos\theta}_{\text{cart motion}} - \underbrace{d\,\dot{\theta} - c\,\mathrm{sign}(\dot{\theta})}_{\text{friction}}
+\label{eq:model}
+\end{equation}
+Here $\omega_0$ is the natural frequency of the pendulum and $\gamma$ says how strongly cart acceleration turns the pendulum. For any rigid pendulum $\gamma = \omega_0^2/g$, so the mass and length of the pendulum need not be known. We add a factor $\kappa$, $\gamma = \kappa\,\omega_0^2/g$, which absorbs a possible error in the steps-per-meter value. The drive does not follow speed changes instantly; this is modeled as a short delay with time constant $\tau$. The same model is used by the firmware estimator, the gain calculation, the trajectory optimizer, the simulator and SysID. The measured values are in Table~\ref{tab:params}.
+
+Two consequences follow from (\ref{eq:model}). Hanging down, the pendulum oscillates with a period of 1.07~s. Upright, it is unstable: a small tilt grows by a factor of two every 0.12~s.
+
+% =============================================================================
+\section{System Identification}
+\label{sec:sysid}
+
+\subsection{Procedure}
+The command \texttt{I} starts three automatic test motions of the cart while the pendulum hangs (all start and end at the center):
+\begin{enumerate}
+    \item 3 swings in resonance ($\pm$4~cm), then free decay with the cart standing still (11~s);
+    \item a sweep of frequencies from 0.4 to 1.8~Hz ($\pm$1.5~cm, 11~s);
+    \item smooth moves to +5~cm, $-$5~cm and back (9~s).
+\end{enumerate}
+The ESP32 stores cart position, commanded speed and encoder counts at 250~Hz in its RAM and sends them to the PC after each motion, so no samples are lost on the serial line. Between motions the firmware damps the pendulum and waits until it is still.
+
+On the PC, \texttt{sys\_id.py} replays the recorded cart motion in the model (\ref{eq:model}) and searches for the five parameters $\omega_0^2$, $\kappa$, $d$, $c$, $\tau$ that make the simulated angle match the measured one (least squares, SciPy~\cite{ref_scipy}). The model is first fitted on motions 1--2 only and used to \emph{predict} motion~3, which checks that it generalizes; the final parameters are then fitted on all three motions. If the errors are small (below 3$^\circ$, and below 4$^\circ$ for the prediction), the script saves the parameters, regenerates the controller gains and the swing-up trajectory, runs the self-test, and can flash the ESP32.
+
+\subsection{Results}
+Fig.~\ref{fig:sysid} compares measured and simulated angles for the run of 15~Nov~2026. The RMS error is 0.059$^\circ$, 0.086$^\circ$ and 0.063$^\circ$ for the three motions, and 0.091$^\circ$ when motion~3 is predicted without being used for fitting. All errors are below one encoder count (0.15$^\circ$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_sysid.pdf}
+\caption{Measured pendulum angle and the identified model for the three SysID motions.}
+\label{fig:sysid}
+\end{figure}
+
+\begin{table}[t]
+\caption{Identified Model and Main Controller Values}
+\label{tab:params}
+\centering
+\footnotesize
+\begin{tabular}{p{4.2cm}r}
+\toprule
+\textbf{Quantity} & \textbf{Value} \\
+\midrule
+$\omega_0^2$ (natural frequency squared) & 34.50~(rad/s)$^2$ \\
+\quad pendulum period & 1.07~s \\
+$\kappa$ (drive gain factor) & 1.054 \\
+$\gamma$ (cart-to-pendulum coupling) & 3.71~rad/m \\
+$d$ (viscous friction) & 0.014~s$^{-1}$ \\
+$c$ (dry friction) & 0.005~rad/s$^2$ \\
+$\tau$ (drive delay) & 2.4~ms \\
+\midrule
+Steps per meter & 52\,704.6 \\
+Control rate & 500~Hz \\
+Balance LQR gains $K$ & see (\ref{eq:K}) \\
+Bottom damping gain $K_d$ & 1.11 \\
+Max.\ speed / acceleration (balance) & 0.70~m/s / 7.5~m/s$^2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The identified $\kappa = 1.054$ means that cart acceleration acts on the pendulum 5.4\% more strongly than the calibrated steps-per-meter value predicts. All controller gains and the swing-up trajectory are computed with this identified value.
+
+% =============================================================================
+\section{Control}
+
+\subsection{State Machine}
+The firmware is organized as the eight-state machine of Fig.~\ref{fig:fsm}. After power-on the cart slowly drives left until it touches the left switch, which defines the position zero. It then moves to the center, damps any pendulum motion and waits. Command \texttt{S} starts the swing-up; when the pendulum arrives at the top, balancing takes over. If the pendulum falls (more than 40$^\circ$ from upright), the cart approaches the rail end, the swing-up leaves its plan, or the user presses \texttt{X}, the cart stops smoothly and the pendulum is damped again. If the pendulum is lifted near upright by hand, the controller catches it and balances it.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{fig_state_machine.pdf}
+\caption{Firmware state machine.}
+\label{fig:fsm}
+\end{figure*}
+
+\subsection{Estimating the Pendulum Speed}
+The controllers need the angular speed of the pendulum, which is not measured. Taking the difference of two encoder readings 2~ms apart is too noisy (about 0.53~rad/s of noise). A simple low-pass filter removes the noise but delays the estimate by about 25~ms, which is too slow for the swing-up. The estimator first \emph{predicts} the angle and speed for the next 2~ms from the model (\ref{eq:model}) and the known cart acceleration, and then corrects the prediction with the encoder reading. This gives a noise of about 0.01~rad/s without the delay.
+
+The encoder zero is kept correct automatically: whenever the cart stands still and the encoder reading does not change by more than 2 counts for 1~s, the firmware knows the pendulum hangs straight down and resets the zero there.
+
+\subsection{Damping at the Bottom}
+To calm the pendulum before a swing-up, the cart is accelerated as
+\begin{equation}
+a = K_d\, \dot{\varphi} \cos\varphi \; - \; 4x - 4v ,
+\end{equation}
+where $\varphi$ is the pendulum angle measured from the hanging position. The first term always removes energy from the pendulum, even when it rotates over the top; $K_d$ is chosen for a damping ratio of 0.35. The second term slowly brings the cart back to the center ($x$, $v$ are cart position and speed).
+
+\subsection{Swing-Up Trajectory}
+Swing-up is planned once on the PC. The optimizer (CasADi~\cite{ref_casadi} with the IPOPT solver~\cite{ref_ipopt}, \texttt{mpc\_generator.py}) searches for the smoothest cart motion that takes the pendulum from hanging still to upright still in 6~s, while keeping the cart within $\pm$22~cm, the speed below 0.4~m/s, the acceleration below 3~m/s$^2$ and the jerk below 40~m/s$^3$. The optimizer discovers by itself that the pendulum must be pumped up in resonance (Fig.~\ref{fig:plan}). The resulting plan uses at most $\pm$15~cm of rail and reaches upright at 3.85~s. It is stored in the firmware as 601 points (every 10~ms).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_swingup_plan.pdf}
+\caption{Optimized swing-up plan: pendulum angle, cart position and cart acceleration (limit $\pm$3~m/s$^2$ dotted).}
+\label{fig:plan}
+\end{figure}
+
+\subsection{Following the Plan: Time-Varying LQR}
+Simply replaying the plan would let any difference between model and reality grow until the pendulum misses the top. The firmware therefore corrects deviations from the plan at every step:
+\begin{equation}
+a = a_{\text{plan}}(t) - K(t)\,\big(s - s_{\text{plan}}(t)\big),
+\end{equation}
+where $s = [x, \theta, v, \dot{\theta}]$ are cart position, pendulum angle, cart speed and pendulum speed. The gains $K(t)$ are different for every moment of the plan and are computed in advance on the PC by the time-varying LQR (TVLQR) method~\cite{ref_tedrake}. On the ESP32 this costs only a few multiplications per step. The swing-up is cancelled if the pendulum is more than 57$^\circ$ away from the plan or the cart is closer than 5.5~cm to the rail end. Balancing takes over after 95\% of the plan once the pendulum is within 28$^\circ$ of upright, slower than 3.5~rad/s, and the cart is within 20~cm of the center.
+
+\subsection{Balancing: LQR}
+At the top the controller computes the cart acceleration as a weighted sum of five deviations:
+\begin{equation}
+a = -\big(K_x x + K_\theta \theta + K_v v + K_\omega \dot{\theta} + K_I {\textstyle\int} x\,dt\big).
+\end{equation}
+The last term (the accumulated cart offset) brings the cart back to the exact center even if the encoder zero is slightly wrong. The gains are computed from the identified model by the standard linear-quadratic regulator (LQR) method~\cite{ref_brunton} (\texttt{params.py}), with weights 40, 80, 6, 2, 20 on the five deviations and 0.5 on the acceleration:
+\begin{equation}
+K = [\,-14.77,\; 50.13,\; -11.39,\; 8.49,\; -6.20\,].
+\label{eq:K}
+\end{equation}
+The positive $K_\theta$ moves the cart under a falling pendulum. The negative $K_x$ looks surprising but is necessary: to bring the cart back to the center, the pendulum must first be tilted toward the center, so the cart briefly moves the other way. In the linear model the closed loop is stable with a phase margin of 64$^\circ$ and tolerates up to 58~ms of extra delay; the measured drive delay is 2.4~ms.
+
+\subsection{Rail Safety}
+In every state the commanded speed is limited so that the cart can always stop before the software limit with 80\% of the allowed deceleration ($v \le \sqrt{1.6\, a_{\max} \cdot \text{distance}}$), and every stop is a smooth ramp. The software limits are $\pm$34~cm while balancing, $\pm$35~cm during swing-up and $\pm$20~cm while damping, leaving about 5~cm to the switches (stopping from 0.7~m/s at 5~m/s$^2$ needs 4.9~cm).
+
+% =============================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{On the Physical Bench}
+On the testbench the firmware homes the cart, damps the pendulum, swings it up and balances it upright autonomously. The rail calibration and the SysID results above were measured on this bench (15~Nov~2026). The quantitative results below are obtained in software-in-the-loop simulation, where the same firmware code runs against the identified bench model.
+
+\subsection{Software-in-the-Loop Tests}
+Before every flash, \texttt{selftest.py} runs the firmware core against the bench model through a complete mission: start 10~cm off-center $\rightarrow$ homing $\rightarrow$ damping $\rightarrow$ swing-up $\rightarrow$ 6~s of balance $\rightarrow$ a kick of 1.2~rad/s to the pendulum $\rightarrow$ stop and fall $\rightarrow$ recovery from a 60$^\circ$ wrong encoder zero $\rightarrow$ the three SysID motions. Besides the identified model, the test uses eight deliberately wrong models. Table~\ref{tab:sil} lists the results and Fig.~\ref{fig:sil} shows one run.
+
+\begin{table}[t]
+\caption{Software-in-the-Loop Results (\texttt{selftest.py})}
+\label{tab:sil}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{True plant} & \textbf{Upright} & \multicolumn{2}{c}{\textbf{Balance RMS}} & \textbf{Kick} & \textbf{Zero fix} \\
+ & \textbf{[s]} & $x$ [mm] & $\theta$ [$^\circ$] & \textbf{max $|x|$ [mm]} & \textbf{[s]} \\
+\midrule
+Identified model & 3.85 & 1.12 & 0.07 & 168 & 8.9 \\
+$\omega_0^2$ $-$7\% & 4.11 & 1.26 & 0.08 & 187 & 9.7 \\
+$\omega_0^2$ $+$10\% & 3.74 & 1.16 & 0.07 & 149 & 7.9 \\
+$\kappa = 0.85$ & 3.81 & 1.57 & 0.09 & 250 & 9.2 \\
+$\kappa = 1.15$ & 3.86 & 1.02 & 0.07 & 155 & 9.0 \\
+Drive delay 12~ms & 3.86 & 0.89 & 0.07 & 165 & 8.9 \\
+Dry friction $c{=}0.4$ & 3.83 & 18.3 & 0.71 & 181 & 7.3 \\
+Viscous friction $\times$3 & 3.84 & 1.45 & 0.08 & 168 & 8.9 \\
+Belt backlash 1~mm & 3.85 & 1.06 & 0.13 & 171 & 9.5 \\
+\bottomrule
+\multicolumn{6}{p{8.2cm}}{\scriptsize Upright: time from the swing-up command until $|\theta|<5^\circ$. Balance RMS over the last 3~s of a 6~s balance. Kick: largest cart offset after a 1.2~rad/s kick (software limit 340~mm). Zero fix: time to correct a 60$^\circ$ encoder-zero error.}
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_sil_run.pdf}
+\caption{Simulated swing-up, balance and kick with the firmware core: identified model and a pendulum with 7\% lower $\omega_0^2$.}
+\label{fig:sil}
+\end{figure}
+
+All nine scenarios pass and the cart never touches a limit switch. With the identified model the pendulum is held within 0.07$^\circ$~RMS and the cart within 1.1~mm~RMS. The position from the step counter differs from the true cart position by at most 0.38~mm (1.55~mm with 1~mm backlash). Additional sweeps show that the swing-up succeeds if the real $\omega_0^2$ is between 8\% below and 12\% above the model, and balancing survives kicks up to about 1.5~rad/s; larger kicks need more rail than is available.
+
+% =============================================================================
+\section{Conclusion}
+We built a stepper-driven cart-pole testbench that swings up and balances a pendulum autonomously. The system rests on three elements: modeling the stepper cart by its acceleration, one C control core that runs both on the ESP32 and in the simulator, and a model measured on the bench that matches the real pendulum within 0.06--0.09$^\circ$. A smooth offline swing-up plan followed by a time-varying LQR and a balancing LQR swings up and balances the real pendulum and passes all nine wrong-model scenarios in simulation.
+
+\section*{Acknowledgment}
+The authors thank project mentor Ivan Shevtsov (Samsung R\&D Institute Ukraine) for technical guidance, the Faculty of Applied Sciences of the Ukrainian Catholic University for academic support, and the Armed Forces of Ukraine for the security that makes this work possible.
+
+\begin{thebibliography}{9}
+\bibitem{ref_astrom} K. J. \r{A}str\"{o}m and K. Furuta, ``Swinging up a pendulum by energy control,'' \textit{Automatica}, vol.~36, no.~2, pp.~287--295, 2000.
+\bibitem{ref_brunton} S. L. Brunton and J. N. Kutz, \textit{Data-Driven Science and Engineering: Machine Learning, Dynamical Systems, and Control}. Cambridge University Press, 2019.
+\bibitem{ref_casadi} J. A. E. Andersson, J. Gillis, G. Horn, J. B. Rawlings, and M. Diehl, ``CasADi: a software framework for nonlinear optimization and optimal control,'' \textit{Mathematical Programming Computation}, vol.~11, no.~1, pp.~1--36, 2019.
+\bibitem{ref_ipopt} A. W\"{a}chter and L. T. Biegler, ``On the implementation of an interior-point filter line-search algorithm for large-scale nonlinear programming,'' \textit{Mathematical Programming}, vol.~106, no.~1, pp.~25--57, 2006.
+\bibitem{ref_tedrake} R. Tedrake, \textit{Underactuated Robotics: Algorithms for Walking, Running, Swimming, Flying, and Manipulation}. Course notes for MIT 6.832, 2023. [Online]. Available: \url{https://underactuated.csail.mit.edu}
+\bibitem{ref_scipy} P. Virtanen \textit{et al.}, ``SciPy 1.0: fundamental algorithms for scientific computing in Python,'' \textit{Nature Methods}, vol.~17, pp.~261--272, 2020.
+\bibitem{ref_espidf} Espressif Systems, \textit{ESP-IDF Programming Guide}. [Online]. Available: \url{https://docs.espressif.com/projects/esp-idf}
+\bibitem{ref_git} T. Omelianchuk, S. Konoval, O. Oksentiuk, and O. Arlamovska, project source code and documentation, GitHub repository. [Online]. Available: \url{https://github.com/timlim24/double-pendulum-stabilization}
+\end{thebibliography}
+
+\end{document}
