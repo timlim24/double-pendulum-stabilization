@@ -62,7 +62,10 @@ HEADER_PATH = COMMON_DIR / "dp_swingup_trajectory.h"
 # щоб лишався запас для зворотного зв'язку.
 T_TOTAL = 7.0
 X_MAX = 0.25
-V_MAX = 0.80   # пів-крок TB6560: 10.5 кГц; запас до межі 0.95 м/с — зворотному зв'язку (з 0.65 було 7/14)
+# Межа швидкості візка залежить від режиму драйвера (DRIVER_MICROSTEP у dp_config.h):
+# частота кроків / STEPS_PER_METER. План бере ~80% від неї — решта для зворотного зв'язку.
+V_DRIVE = min(HW["MAX_CART_VELOCITY"], HW["MAX_STEP_FREQ_HZ"] / HW["STEPS_PER_METER"])
+V_MAX = round(min(0.80, 0.81 * V_DRIVE), 2)  # 1/8: 0.55 м/с, пів-кроку: 0.77 м/с
 A_MAX = 6.0
 J_MAX = 150.0
 TH1_MAX = 4.9  # 281°: перекрут дроту під час підйому (межа 360°)
@@ -238,7 +241,7 @@ def _perturb(p: DPParams, v: dict) -> DPParams:
 
 def closed_loop_ok(p_true: DPParams, fine, K_fine, dt):
     """Відстеження траєкторії з TVLQR на "справжній" моделі p_true. True — дійшов у зону захоплення."""
-    v_max, a_max = HW["MAX_CART_VELOCITY"], HW["SWINGUP_MAX_ACCEL"]
+    v_max, a_max = V_DRIVE, HW["SWINGUP_MAX_ACCEL"]
     s = fine[:6, 0].copy()
     s[1] += 0.005
     n = fine.shape[1]

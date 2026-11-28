@@ -7,7 +7,7 @@
 #define DP_SWING_DT 0.0100f
 #define DP_SWING_T 7.0000f
 #define DP_SWING_X_MAX 0.250f
-#define DP_SWING_V_MAX 0.800f
+#define DP_SWING_V_MAX 0.550f
 #define DP_SWING_A_MAX 6.000f
 #define DP_SWING_TH1_MAX 4.900f
 
