@@ -23,10 +23,13 @@ swingup_log.py (подвійний маятник)
 """
 
 import argparse
+import os
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 import numpy as np
 
@@ -37,6 +40,7 @@ sys.path.insert(0, str(HERE))
 import controller_lib as cl  # noqa: E402
 from hwconfig import HW  # noqa: E402
 from params import load_params  # noqa: E402
+from sys_id import _import_plt, detect_loop_stalls  # noqa: E402
 
 DATA_DIR = ROOT / "sysid_data"
 PLOT_PATH = ROOT / "swingup_dp_log.png"
@@ -113,9 +117,20 @@ def record(port, baud, timeout=120.0, balance=False):
     return path
 
 
-def analyze_balance(d):
+def _report_stalls(ticks2, dt):
+    stalls = detect_loop_stalls(ticks2, dt)
+    if stalls:
+        ts = ", ".join(f"{t:.3f}с (~{ms:.0f}мс)" for t, _, _, _, ms in stalls[:6])
+        more = f" (+{len(stalls) - 6})" if len(stalls) > 6 else ""
+        print(f"\033[33m! Виявлено {len(stalls)} зависань циклу: {ts}{more}\033[0m")
+    else:
+        print("Зависання циклу: 0 ✓")
+
+
+def analyze_balance(d, no_plot=False):
     """Захоплення з руки: баланс і (можливо) падіння."""
     dt = float(d["dt"])
+    _report_stalls(d["ticks2"], dt)
     x, v = d["x"], d["v"]
     t1 = d["ticks1"] * RPT1
     th1 = min((s * np.pi + t1 for s in (1, -1)), key=lambda a: abs(a[0]))  # вгорі θ1 ≈ 0
@@ -141,38 +156,38 @@ def analyze_balance(d):
         zc = np.where(np.diff(np.sign(y)) != 0)[0]
         if len(zc) > 3:
             print(f"  коливання θ1: ~{1 / (2 * np.mean(np.diff(zc)) * dt):.1f} Гц")
-    import matplotlib
+    if not no_plot:
+        plt = _import_plt()
+        if plt is not None:
+            fig, ax = plt.subplots(4, 1, figsize=(13, 11), sharex=True)
+            ax[0].plot(t, x * 100, "b")
+            ax[0].set_ylabel("X, см")
+            ax[1].plot(t, v, "b", label="v команда")
+            ax[1].set_ylabel("V, м/с")
+            ax[2].plot(t, a, "g", lw=0.8)
+            ax[2].set_ylabel("a, м/с²")
+            ax[3].plot(t, np.degrees(th1), "b", label="θ1")
+            ax[3].plot(t, np.degrees(th2), "orange", label="θ2")
+            ax[3].set_ylim(-45, 45)
+            ax[3].set_ylabel("кут від верху, °")
+            ax[3].set_xlabel("Час від захоплення, с")
+            for axx in ax:
+                axx.grid(alpha=0.4, ls="--")
+                if t_fall is not None:
+                    axx.axvline(t_fall, color="r", ls=":")
+            ax[3].legend()
+            plt.tight_layout()
+            plt.savefig(PLOT_PATH, dpi=110)
+            plt.close(fig)
+            print(f"✓ Графік: {PLOT_PATH}")
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
-    fig, ax = plt.subplots(4, 1, figsize=(13, 11), sharex=True)
-    ax[0].plot(t, x * 100, "b")
-    ax[0].set_ylabel("X, см")
-    ax[1].plot(t, v, "b", label="v команда")
-    ax[1].set_ylabel("V, м/с")
-    ax[2].plot(t, a, "g", lw=0.8)
-    ax[2].set_ylabel("a, м/с²")
-    ax[3].plot(t, np.degrees(th1), "b", label="θ1")
-    ax[3].plot(t, np.degrees(th2), "orange", label="θ2")
-    ax[3].set_ylim(-45, 45)
-    ax[3].set_ylabel("кут від верху, °")
-    ax[3].set_xlabel("Час від захоплення, с")
-    for axx in ax:
-        axx.grid(alpha=0.4, ls="--")
-        if t_fall is not None:
-            axx.axvline(t_fall, color="r", ls=":")
-    ax[3].legend()
-    plt.tight_layout()
-    plt.savefig(PLOT_PATH, dpi=110)
-    print(f"✓ Графік: {PLOT_PATH}")
-
-
-def analyze(path):
+def analyze(path, no_plot=False):
     d = np.load(path, allow_pickle=True)
     if bool(d["balance"]) if "balance" in d.files else False:
-        return analyze_balance(d)
+        return analyze_balance(d, no_plot=no_plot)
     dt, side = float(d["dt"]), int(d["side"])
+    _report_stalls(d["ticks2"], dt)
     x, v = d["x"], d["v"]
     # кути (від верху): θ1 = ±π + тіки; β без цілих обертів (ланка 2 крутиться вільно)
     th1 = side * np.pi + d["ticks1"] * RPT1
@@ -190,7 +205,14 @@ def analyze(path):
 
     w1 = savgol_filter(th1, 15, 3, deriv=1, delta=dt)
     w2 = savgol_filter(th2, 15, 3, deriv=1, delta=dt)
-    vin = np.where(np.abs(v) * HW["STEPS_PER_METER"] < HW["MIN_STEP_FREQ"], 0, v)
+    v_dead = HW["MIN_STEP_FREQ"] / HW["STEPS_PER_METER"]
+    vin = np.where(np.abs(v) < v_dead, 0.0, v)
+    n_ol = min(len(v), int(round(4.0 / dt)))
+    ol1, ol2 = cl.simulate_open_loop(p.plant_vector(), [th1[0], th2[0], 0.0, 0.0], dt, vin[:n_ol])
+    ol_e1 = float(np.degrees(np.sqrt(np.mean((ol1 - th1[:n_ol]) ** 2))))
+    ol_eb = float(np.degrees(np.sqrt(np.mean(((ol2 - ol1) - (th2[:n_ol] - th1[:n_ol])) ** 2))))
+    print(f"\nНеперервна open-loop модель (0..{n_ol * dt:.1f} с): RMS θ1={ol_e1:.1f}°, β={ol_eb:.1f}°")
+
     seg = int(SEG / dt)
     m1, m2 = np.full_like(th1, np.nan), np.full_like(th2, np.nan)
     print(f"\nМодель vs стенд, перезапуск кожні {SEG} с (похибка в кінці відрізка):")
@@ -221,36 +243,40 @@ def analyze(path):
         print(f"  > {lim:2d}°: ланка 1 — {t[i1]:.2f} с" if i1 is not None else f"  > {lim:2d}°: ланка 1 — ні",
               f"| ланка 2 — {t[i2]:.2f} с" if i2 is not None else "| ланка 2 — ні")
 
-    print(f"max |v| факт {np.abs(v).max():.2f} м/с, max |x| {np.abs(x).max():.3f} м")
+    vmax_log = float(np.abs(v).max())
+    ac_log = np.gradient(v, dt)
+    v_sat = float(np.mean(np.abs(v) > max(vmax_log - 0.01, 0.50)) * 100.0)
+    a_sat = float(np.mean(np.abs(ac_log) > 0.95 * HW["SWINGUP_MAX_ACCEL"]) * 100.0)
+    print(f"max |v|={vmax_log:.2f} м/с (насичення {v_sat:.1f}%), насичення |a|={a_sat:.1f}%, max |x|={np.abs(x).max():.3f} м")
+    print(f"max |ω1|={np.abs(w1).max():.1f} рад/с, max |ω_rel|={np.abs(w2 - w1).max():.1f} рад/с")
 
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(4, 1, figsize=(13, 12), sharex=True)
-    ax[0].plot(tp, ref[0] * 100, "k--", lw=1, label="план")
-    ax[0].plot(t, x * 100, "b", lw=1.3, label="факт")
-    ax[0].set_ylabel("X, см")
-    ax[1].plot(tp, ref[3], "k--", lw=1, label="план")
-    ax[1].plot(t, v, "b", lw=1.3, label="команда")
-    ax[1].set_ylabel("V, м/с")
-    ax[2].plot(tp, np.degrees(ref[1]), "k--", lw=1, label="план")
-    ax[2].plot(t, np.degrees(th1), "b", lw=1.3, label="факт")
-    ax[2].plot(t, np.degrees(m1), "r:", lw=1.2, label=f"модель (ті самі команди, перезапуск кожні {SEG} с)")
-    ax[2].set_ylabel("θ1, °")
-    ax[3].plot(t[:n], e2, "b", lw=1.3, label="ланка 2: факт − план")
-    ax[3].plot(t, em2, "r:", lw=1.2, label=f"ланка 2: факт − модель (за {SEG} с)")
-    ax[3].plot(t[:n], e1, "g", lw=1, label="ланка 1: факт − план")
-    ax[3].set_ylabel("похибка, °")
-    ax[3].set_ylim(-90, 90)
-    ax[3].set_xlabel("Час, с")
-    for a in ax:
-        a.grid(alpha=0.4, ls="--")
-        a.legend(loc="upper right", fontsize=8)
-    plt.tight_layout()
-    plt.savefig(PLOT_PATH, dpi=110)
-    print(f"✓ Графік: {PLOT_PATH}")
+    if not no_plot:
+        plt = _import_plt()
+        if plt is not None:
+            fig, ax = plt.subplots(4, 1, figsize=(13, 12), sharex=True)
+            ax[0].plot(tp, ref[0] * 100, "k--", lw=1, label="план")
+            ax[0].plot(t, x * 100, "b", lw=1.3, label="факт")
+            ax[0].set_ylabel("X, см")
+            ax[1].plot(tp, ref[3], "k--", lw=1, label="план")
+            ax[1].plot(t, v, "b", lw=1.3, label="команда")
+            ax[1].set_ylabel("V, м/с")
+            ax[2].plot(tp, np.degrees(ref[1]), "k--", lw=1, label="план")
+            ax[2].plot(t, np.degrees(th1), "b", lw=1.3, label="факт")
+            ax[2].plot(t, np.degrees(m1), "r:", lw=1.2, label=f"модель (ті самі команди, перезапуск кожні {SEG} с)")
+            ax[2].set_ylabel("θ1, °")
+            ax[3].plot(t[:n], e2, "b", lw=1.3, label="ланка 2: факт − план")
+            ax[3].plot(t, em2, "r:", lw=1.2, label=f"ланка 2: факт − модель (за {SEG} с)")
+            ax[3].plot(t[:n], e1, "g", lw=1, label="ланка 1: факт − план")
+            ax[3].set_ylabel("похибка, °")
+            ax[3].set_ylim(-90, 90)
+            ax[3].set_xlabel("Час, с")
+            for a in ax:
+                a.grid(alpha=0.4, ls="--")
+                a.legend(loc="upper right", fontsize=8)
+            plt.tight_layout()
+            plt.savefig(PLOT_PATH, dpi=110)
+            plt.close(fig)
+            print(f"✓ Графік: {PLOT_PATH}")
 
 
 def main():
@@ -260,8 +286,9 @@ def main():
     ap.add_argument("--file", help="розібрати збережений запис")
     ap.add_argument("--balance", action="store_true",
                     help="записати баланс після захоплення з руки (без підйому)")
+    ap.add_argument("--no-plot", action="store_true", help="не генерувати/не перезаписувати swingup_dp_log.png")
     a = ap.parse_args()
-    analyze(a.file if a.file else record(a.port, a.baud, balance=a.balance))
+    analyze(a.file if a.file else record(a.port, a.baud, balance=a.balance), no_plot=a.no_plot)
 
 
 if __name__ == "__main__":

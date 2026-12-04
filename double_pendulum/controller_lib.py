@@ -181,7 +181,10 @@ class Plant:
     """Модель стенду: кроковий візок + дві ланки + енкодери + стопери."""
 
     def __init__(self, params):
-        self.h = LIB.dplant_create(_dvec(params.plant_vector()))
+        pv = params.plant_vector()
+        if len(pv) != 14:
+            raise ValueError(f"очікувалось 14 параметрів моделі, отримано {len(pv)}")
+        self.h = LIB.dplant_create(_dvec(pv))
         self._o = (C.c_double * 11)()
 
     def __del__(self):
@@ -190,7 +193,10 @@ class Plant:
             self.h = None
 
     def set_params(self, params):
-        LIB.dplant_set_params(self.h, _dvec(params.plant_vector()))
+        pv = params.plant_vector()
+        if len(pv) != 14:
+            raise ValueError(f"очікувалось 14 параметрів моделі, отримано {len(pv)}")
+        LIB.dplant_set_params(self.h, _dvec(pv))
 
     def reset(self, x=0.0, th1=np.pi, th2=np.pi, w1=0.0, w2=0.0, off1=0, off2=0):
         LIB.dplant_reset(self.h, x, th1, th2, w1, w2, int(off1), int(off2))
@@ -219,7 +225,9 @@ class Plant:
 
 
 def simulate_open_loop(pvec, s0, dt, v_in):
-    """Відкритий контур (SysID). pvec — 12 параметрів моделі, s0 = [θ1, θ2, ω1, ω2]."""
+    """Відкритий контур (SysID). pvec — 14 параметрів моделі, s0 = [θ1, θ2, ω1, ω2]."""
+    if len(pvec) != 14:
+        raise ValueError(f"очікувалось 14 параметрів моделі, отримано {len(pvec)}")
     v = np.ascontiguousarray(v_in, dtype=np.float64)
     o1, o2 = np.zeros_like(v), np.zeros_like(v)
     dp = C.POINTER(C.c_double)

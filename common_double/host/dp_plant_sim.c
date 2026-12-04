@@ -14,7 +14,7 @@
 // Тож якщо модель стартує з θ1 = −π, а прошивка вважає +π, — облік перекруту
 // хибний на 1 оберт, рівно як на стенді.
 //
-// Параметри (12): [J1, J2, c12, G1, G2, γ1, γ2, d1, d2, c1, c2, τ]
+// Параметри (14): [J1, J2, c12, G1, G2, γ1, γ2, d1, d2, c1, c2, q1, q2, τ]
 // =============================================================================
 #include "dp_config.h"
 
@@ -26,10 +26,10 @@
 
 #define COULOMB_EPS 0.05
 #define WALL_OVERTRAVEL 0.003
-#define NPAR 12
+#define NPAR 14
 
 typedef struct {
-  double J1, J2, c12, G1, G2, ga1, ga2, d1, d2, c1, c2, tau;
+  double J1, J2, c12, G1, G2, ga1, ga2, d1, d2, c1, c2, q1, q2, tau;
 } dpp_t;
 
 typedef struct {
@@ -57,7 +57,9 @@ static void set_p(dpp_t *p, const double *v) {
   p->d2 = v[8];
   p->c1 = v[9];
   p->c2 = v[10];
-  p->tau = v[11];
+  p->q1 = v[11];
+  p->q2 = v[12];
+  p->tau = v[13];
 }
 
 static void acc(const dpp_t *p, double th1, double th2, double w1, double w2, double a,
@@ -66,8 +68,10 @@ static void acc(const dpp_t *p, double th1, double th2, double w1, double w2, do
   double wr = w2 - w1;
   double f1 = -p->d1 * w1 - p->c1 * tanh(w1 / COULOMB_EPS);
   double f2 = -p->d2 * wr - p->c2 * tanh(wr / COULOMB_EPS); // момент тертя ліктя на ланку 2
-  double r1 = p->G1 * sin(th1) + p->ga1 * a * cos(th1) - p->c12 * sd * w2 * w2 + f1 - f2;
-  double r2 = p->G2 * sin(th2) + p->ga2 * a * cos(th2) + p->c12 * sd * w1 * w1 + f2;
+  double r1 = p->G1 * sin(th1) + p->ga1 * a * cos(th1) - p->c12 * sd * w2 * w2 + f1 - f2 -
+              p->q1 * w1 * fabs(w1);
+  double r2 = p->G2 * sin(th2) + p->ga2 * a * cos(th2) + p->c12 * sd * w1 * w1 + f2 -
+              p->q2 * w2 * fabs(w2);
   double m12 = p->c12 * cd;
   double det = p->J1 * p->J2 - m12 * m12;
   *a1 = (p->J2 * r1 - m12 * r2) / det;

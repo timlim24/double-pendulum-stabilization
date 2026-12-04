@@ -37,7 +37,7 @@ typedef struct {
   float x, v, th1, th2, phi1, phi2, w1, w2;
   int32_t enc1, enc2, zero1, zero2;
   bool homed, stop_l, stop_r, guard, fault;
-  uint32_t loop_us_max;
+  uint32_t loop_us_max, period_us_max, overruns;
 } telemetry_t;
 
 static telemetry_t s_tel;
@@ -65,12 +65,25 @@ static void control_task(void *arg) {
   dp_init(&ctrl, encoder1_get_count(), encoder2_get_count());
 
   const TickType_t period = pdMS_TO_TICKS(1000 / CTRL_RATE_HZ);
+  const TickType_t step_ticks = period > 0 ? period : 1;
   TickType_t last_wake = xTaskGetTickCount();
-  uint32_t loop_max = 0;
+  int64_t t_prev = 0;
+  uint32_t loop_max = 0, period_max = 0, overruns = 0;
 
   while (1) {
-    vTaskDelayUntil(&last_wake, period > 0 ? period : 1);
+    vTaskDelayUntil(&last_wake, step_ticks);
+    TickType_t now_tick = xTaskGetTickCount();
+    if ((TickType_t)(now_tick - last_wake) >= step_ticks) {
+      last_wake = now_tick;
+      overruns++;
+    }
     int64_t t0 = esp_timer_get_time();
+    if (t_prev > 0) {
+      uint32_t per = (uint32_t)(t0 - t_prev);
+      if (per > period_max)
+        period_max = per;
+    }
+    t_prev = t0;
 
     // 1. Датчики
     stoppers_update();
@@ -141,6 +154,8 @@ static void control_task(void *arg) {
     s_tel.guard = ctrl.twist_guard;
     s_tel.fault = ctrl.twist_fault;
     s_tel.loop_us_max = loop_max;
+    s_tel.period_us_max = period_max;
+    s_tel.overruns = overruns;
     taskEXIT_CRITICAL(&s_tel_mux);
   }
 }
@@ -237,11 +252,12 @@ static void io_task(void *arg) {
     const char *tw = t.fault ? "МЕЖА!" : (t.guard ? "ЗАХИСТ" : "OK");
     printf("[%s] X:%+6.3fm | V:%+5.2fm/s | L:%d R:%d | θ1:%+7.1f° θ2:%+6.1f° "
            "(низ %+6.1f° %+6.1f°) | w1:%+5.2f w2:%+5.2f | перекрут:%s | "
-           "Тіки:%ld/%ld Нуль:%ld/%ld | %s%s | цикл:%luмкс\r\n",
+           "Тіки:%ld/%ld Нуль:%ld/%ld | %s%s | цикл:%luмкс пер:%luмкс проп:%lu\r\n",
            dp_state_name(t.state), t.x, t.v, t.stop_l ? 0 : 1, t.stop_r ? 0 : 1, t.th1 * r2d,
            t.th2 * r2d, t.phi1 * r2d, t.phi2 * r2d, t.w1, t.w2, tw, (long)t.enc1, (long)t.enc2,
            (long)t.zero1, (long)t.zero2, t.homed ? "home OK" : "НЕ КАЛІБР.",
-           stepper_counter_ok() ? "" : " (!PCNT)", (unsigned long)t.loop_us_max);
+           stepper_counter_ok() ? "" : " (!PCNT)", (unsigned long)t.loop_us_max,
+           (unsigned long)t.period_us_max, (unsigned long)t.overruns);
   }
 }
 

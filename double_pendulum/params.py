@@ -14,7 +14,8 @@ params.py (подвійний маятник)
   [J1           c12 cos(θ1−θ2)] [θ1'']   [G1 sinθ1 + γ1 a cosθ1 − c12 sin(θ1−θ2) ω2² + τ1]
   [c12 cos(θ1−θ2)           J2] [θ2''] = [G2 sinθ2 + γ2 a cosθ2 + c12 sin(θ1−θ2) ω1² + τ2]
 
-  τ1 = −d1 ω1 − c1 tanh(ω1/ε) − τ_л,   τ2 = τ_л,   τ_л = −d2 (ω2−ω1) − c2 tanh((ω2−ω1)/ε)
+  τ1 = −d1 ω1 − c1 tanh(ω1/ε) − q1 ω1|ω1| − τ_л,
+  τ2 = τ_л − q2 ω2|ω2|,   τ_л = −d2 (ω2−ω1) − c2 tanh((ω2−ω1)/ε)
 
 Зміст параметрів (m — маса, l — відстань від осі до центру мас, L1 — відстань
 між осями ланки 1, J1p/J2p — момент інерції ланки відносно СВОЄЇ осі):
@@ -46,6 +47,7 @@ PARAMS_JSON = COMMON_DIR / "dp_params.json"
 PARAMS_H = COMMON_DIR / "dp_params.h"
 G = 9.81
 COULOMB_EPS = 0.05
+DRAG_EPS_SQ = 1e-4  # згладжування |ω| ≈ sqrt(ω² + ε²) для CasADi/IPOPT
 
 
 def default_geometry() -> dict:
@@ -97,6 +99,9 @@ class DPParams:
     d2: float = 1.0e-4
     c1: float = 1.0e-4
     c2: float = 1.0e-4
+    # Зовнішній квадратичний опір повітря (Н·м·с²): −q_i · ω_i · |ω_i|
+    q1: float = 0.0
+    q2: float = 0.0
     tau_act: float = 0.0024  # запізнення приводу (с), з SysID одинарного
 
     # Ваги LQR балансу: [x, θ1, θ2, v, ω1, ω2, ∫x], R
@@ -114,9 +119,9 @@ class DPParams:
         return self.kappa * self.G2 / G
 
     def plant_vector(self):
-        """12 параметрів для dp_plant_sim.c."""
+        """14 параметрів для dp_plant_sim.c."""
         return [self.J1, self.J2, self.c12, self.G1, self.G2, self.ga1, self.ga2,
-                self.d1, self.d2, self.c1, self.c2, self.tau_act]
+                self.d1, self.d2, self.c1, self.c2, self.q1, self.q2, self.tau_act]
 
 
 def load_params(path: Path = PARAMS_JSON) -> DPParams:
@@ -134,7 +139,7 @@ def save_params(p: DPParams, path: Path = PARAMS_JSON) -> None:
 # -----------------------------------------------------------------------------
 # Нелінійна модель (numpy або casadi)
 # -----------------------------------------------------------------------------
-def dp_acc(p: DPParams, th1, th2, w1, w2, a, sin=np.sin, cos=np.cos, tanh=np.tanh, coulomb=True):
+def dp_acc(p: DPParams, th1, th2, w1, w2, a, sin=np.sin, cos=np.cos, tanh=np.tanh, coulomb=True, sqrt=None):
     d = th1 - th2
     sd, cd = sin(d), cos(d)
     wr = w2 - w1
@@ -143,8 +148,14 @@ def dp_acc(p: DPParams, th1, th2, w1, w2, a, sin=np.sin, cos=np.cos, tanh=np.tan
     if coulomb:
         f1 = f1 - p.c1 * tanh(w1 / COULOMB_EPS)
         f2 = f2 - p.c2 * tanh(wr / COULOMB_EPS)
-    r1 = p.G1 * sin(th1) + p.ga1 * a * cos(th1) - p.c12 * sd * w2**2 + f1 - f2
-    r2 = p.G2 * sin(th2) + p.ga2 * a * cos(th2) + p.c12 * sd * w1**2 + f2
+    if sqrt is not None:
+        abs1 = sqrt(w1 * w1 + DRAG_EPS_SQ)
+        abs2 = sqrt(w2 * w2 + DRAG_EPS_SQ)
+    else:
+        abs1 = np.abs(w1)
+        abs2 = np.abs(w2)
+    r1 = p.G1 * sin(th1) + p.ga1 * a * cos(th1) - p.c12 * sd * w2**2 + f1 - f2 - p.q1 * w1 * abs1
+    r2 = p.G2 * sin(th2) + p.ga2 * a * cos(th2) + p.c12 * sd * w1**2 + f2 - p.q2 * w2 * abs2
     m12 = p.c12 * cd
     det = p.J1 * p.J2 - m12 * m12
     return (p.J2 * r1 - m12 * r2) / det, (p.J1 * r2 - m12 * r1) / det
@@ -250,22 +261,39 @@ def down_rate_gains(p: DPParams):
     Гасіння малих коливань унизу лише по кутових швидкостях:
         a = −(k1·ω1 + k2·ω2) − kx·x − kv·v
     Без кутів — тож зсув нуля енкодерів (поки автокорекція його не прибрала) не
-    штовхає візок убік. (k1, k2) підбираються так, щоб найгірше затухання двох
-    мод коливань було максимальним. Повертає (k1, k2, ζ_min).
+    штовхає візок убік. Підбираємо пасивні коефіцієнти (k1 ≤ 0, k2 ≤ 0), стійкі
+    при будь-якому сухому терті/залипанні шарнірів поблизу ω ≈ 0 (інакше k2 > 0
+    підкачує ланку 2, коли ланка 1 пригальмована c1). Максимізуємо найгіршу
+    швидкість згасання −Re(λ) коливальних мод по сітці еквівалентного тертя.
+    Повертає (k1, k2, ζ_min).
     """
-    A, B = linear(p, top=False)
+    A0, B = linear(p, top=False)
+    Mi = np.linalg.inv(_mass(p))
     kx, kv = HW["DOWN_K_X"], HW["DOWN_K_V"]
-    best = (-1.0, 0.0, 0.0)
-    for k1 in np.linspace(-20, 20, 81):
-        for k2 in np.linspace(-8, 8, 65):
-            lam = np.linalg.eigvals(A + B @ np.array([[-kx, 0, 0, -kv, -k1, -k2]]))
-            if lam.real.max() > -1e-3:
-                continue
-            osc = sorted(lam[lam.imag > 0.5], key=abs)[-2:]
-            z = min(-l.real / abs(l) for l in osc) if osc else 1.0
-            if z > best[0]:
-                best = (float(z), float(k1), float(k2))
-    return best[1], best[2], best[0]
+    cases = []
+    for d1a, d2a in ((0.0, 0.0), (0.05, 0.0), (0.2, 0.0), (1.0, 0.0), (10.0, 0.0), (0.0, 0.05), (0.0, 1.0)):
+        Ac = A0.copy()
+        d1, d2 = p.d1 + d1a, p.d2 + d2a
+        Ac[4:, 4:] = Mi @ np.array([[-(d1 + d2), d2], [d2, -d2]])
+        cases.append(Ac)
+    best = (-1.0, 0.0, 0.0, 0.0)  # (sigma_min, z_min, k1, k2)
+    for k1 in np.linspace(-15.0, 0.0, 61):
+        for k2 in np.linspace(-6.0, 0.0, 49):
+            F = np.array([[-kx, 0, 0, -kv, -k1, -k2]])
+            smin, zmin = 1e9, 1e9
+            ok = True
+            for Ac in cases:
+                lam = np.linalg.eigvals(Ac + B @ F)
+                if lam.real.max() > -1e-3:
+                    ok = False
+                    break
+                osc = [l for l in lam if l.imag > 0.5]
+                if osc:
+                    smin = min(smin, min(-l.real for l in osc))
+                    zmin = min(zmin, min(-l.real / abs(l) for l in osc))
+            if ok and smin > best[0]:
+                best = (float(smin), float(zmin), float(k1), float(k2))
+    return best[2], best[3], best[1]
 
 
 def write_c_header(p: DPParams, path: Path = PARAMS_H) -> None:
@@ -294,6 +322,8 @@ def write_c_header(p: DPParams, path: Path = PARAMS_H) -> None:
         f"#define DP_D2 {f(p.d2)}",
         f"#define DP_C1 {f(p.c1)}",
         f"#define DP_C2 {f(p.c2)}",
+        f"#define DP_Q1 {f(p.q1)}",
+        f"#define DP_Q2 {f(p.q2)}",
         f"#define DP_TAU_ACT {f(p.tau_act)}",
         "",
         f"// Власні частоти внизу: {w_slow / 2 / np.pi:.3f} Гц і {w_fast / 2 / np.pi:.3f} Гц",

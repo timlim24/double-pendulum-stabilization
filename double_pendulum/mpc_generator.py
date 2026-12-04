@@ -2,45 +2,50 @@
 mpc_generator.py (подвійний маятник)
 ====================================
 Офлайн-оптимізація траєкторії підйому ПОДВІЙНОГО маятника (CasADi + IPOPT) +
-часозмінний LQR (TVLQR) для відстеження на залізі. Той самий підхід, що й в
-одинарного (single_pendulum/mpc_generator.py), але модель з двома ланками.
+часозмінний LQR (TVLQR) для відстеження на залізі.
 
 Модель кінематична: стан [x, θ1, θ2, v, ω1, ω2, a], керування — ривок j = da/dt.
+Враховано в'язке тертя та зовнішній квадратичний опір повітря (q1, q2).
 Старт: обидві ланки висять (θ1 = θ2 = +π). Фініш: обидві вертикально вгору
-(θ1 = 0, θ2 = 2πk — ланка 2 може зробити кілька обертів, їй можна), візок у центрі.
+(θ1 = 0, θ2 = 2πk), візок у центрі.
 
 Перекрут дроту: |θ1| ≤ TH1_MAX у всій траєкторії (межа конструкції 360°,
 запас — на похибки відстеження). Старт з −π — дзеркальна траєкторія, її
 прошивка отримує сама (усе з мінусом), окремо не генерується.
 
-Задача для подвійного маятника сильно неопукла: з "наївного" початкового
-наближення IPOPT не сходиться. Тому:
-  1. початкове наближення — симуляція накачки енергії (a ∝ горизонтальному
-     імпульсу ланок) з різними коефіцієнтами (seed);
-  2. продовження: м'який штраф за фініш (вага 10 → 1e3 → 1e5), потім жорсткий
-     фініш з θ2(T) = найближче 2πk;
-  3. кілька seed паралельно; з розв'язків, що зійшлися, береться НАЙНАДІЙНІШИЙ:
-     кожен проганяється з TVLQR на моделях з похибкою ±2–3% (і тертям ×3),
-     перемагає той, що найчастіше доходить у зону захоплення.
+Генератор формує різноманітних кандидатів (плавні інтерполяційні наближення з
+0 / ±1 обертом ланки 2 + накачка енергії на кількох тривалостях і межах
+швидкості), відбирає розв'язки за НАДІЙНІСТЮ в повній SIL-симуляції контуру
+прошивки (оцінювач RK4 + τ_act + квантування + 1 с LQR-балансу після перехоплення)
+на 24 збурених моделях.
 
 Результат:
   * double_pendulum/swingup_trajectory.npz
   * common_double/dp_swingup_trajectory.h
 
-На стенді: a = a_ref(t) − K(t)·(s − s_ref(t)), s = [x, θ1, θ2, v, ω1, ω2].
+На стенді: a = a_ref(t + τ + dt/2) − K(t)·(s − s_ref(t)), s = [x, θ1, θ2, v, ω1, ω2].
 """
 
-import argparse
 import os
+
+# Вимкнути мультитрединг BLAS до імпорту NumPy/CasADi, щоб паралельні IPOPT-воркери не сперечалися за ядра
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+
+import argparse
+import copy as _copy
+import math
+import multiprocessing as mp
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 import scipy.linalg
-
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 try:
     import casadi as ca
@@ -48,43 +53,37 @@ except ImportError:  # pragma: no cover
     ca = None
 
 try:
+    from . import controller_lib as cl
     from .hwconfig import COMMON_DIR, HW
-    from .params import DPParams, dp_acc, load_params, terminal_cost_6state
+    from .params import DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
 except ImportError:
+    import controller_lib as cl
     from hwconfig import COMMON_DIR, HW
-    from params import DPParams, dp_acc, load_params, terminal_cost_6state
+    from params import DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
 
 HERE = Path(__file__).resolve().parent
 NPZ_PATH = HERE / "swingup_trajectory.npz"
 HEADER_PATH = COMMON_DIR / "dp_swingup_trajectory.h"
 
-# Обмеження траєкторії — м'якші за апаратні (|v| ≤ 0.65, |a| ≤ 7.5, рейка ±35 см),
+# Обмеження траєкторії — м'якші за апаратні (|a| ≤ 7.5, рейка ±35 см),
 # щоб лишався запас для зворотного зв'язку.
-T_TOTAL = 7.0
 X_MAX = 0.25
 # Межа швидкості візка залежить від режиму драйвера (DRIVER_MICROSTEP у dp_config.h):
 # частота кроків / STEPS_PER_METER. План бере ~80% від неї — решта для зворотного зв'язку.
 V_DRIVE = min(HW["MAX_CART_VELOCITY"], HW["MAX_STEP_FREQ_HZ"] / HW["STEPS_PER_METER"])
-V_MAX = round(min(0.80, 0.81 * V_DRIVE), 2)  # 1/8: 0.55 м/с, пів-кроку: 0.77 м/с
+V_MAX = round(min(0.77, 0.81 * V_DRIVE), 2)  # пів-кроку: 0.77 м/с, 1/8: 0.55 м/с
+T_TOTAL = 5.0 if V_MAX > 0.60 else 6.0
 A_MAX = 6.0
 J_MAX = 150.0
 TH1_MAX = 4.9  # 281°: перекрут дроту під час підйому (межа 360°)
-# Обмеження обертання ланки 2 відносно ланки 1 |ω2 − ω1|. Для параметрів стенду
-# (SysID 28.11) усі знайдені підйоми крутять ланку 2 до ~40 рад/с; жорстке
-# обмеження (12–24 рад/с) чи штраф — розв'язку не дають. Тому за замовчуванням
-# вимкнено; лишено, щоб спробувати після зміни приводу (вища швидкість візка).
-W_REL_MAX = 60.0  # рад/с
-W_REL_COST = 0.0
+W_REL_MAX = 25.0  # рад/с: прибирає шалений спін ланки 2 і втрати на аеродинаміці
+W_REL_COST = 0.05
+W2_COST = 0.05
 OPT_DT = 0.02
-STORE_DT = 0.01
-# Сухе тертя в шарнірах мізерне (~1e-4 Н·м проти G1 ≈ 0.85 Н·м), а його гладка
-# апроксимація tanh(ω/ε) робить задачу для IPOPT дуже жорсткою — для подвійного
-# маятника оптимізатор з ним не сходиться. В'язке тертя враховується.
-COULOMB = False
+STORE_DT = 0.002  # точна сітка 500 Гц (нульова похибка LERP)
+COULOMB = False   # сухе тертя мізерне (~1e-4 Н·м), а tanh робить IPOPT жорстким
 
 # Дискретизація лінеаризованої моделі для TVLQR (крок 2 мс):
-#   "expm"    — точна, через матричну експоненту (ZOH);
-#   "taylor2" — наближена: Ad = I + A·dt + A²·dt²/2 (як раніше).
 TVLQR_DISCRETIZATION = "expm"
 
 # Ваги TVLQR [x, θ1, θ2, v, ω1, ω2], R
@@ -95,138 +94,234 @@ TV_R = np.array([[2.0]])
 def _f_casadi(p: DPParams):
     s = ca.SX.sym("s", 7)
     j = ca.SX.sym("j")
-    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], ca.sin, ca.cos, ca.tanh, coulomb=COULOMB)
+    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], ca.sin, ca.cos, ca.tanh, coulomb=COULOMB, sqrt=ca.sqrt)
     return ca.Function("f", [s, j], [ca.vertcat(s[3], s[4], s[5], s[6], a1, a2, j)])
 
 
-def initial_guess(p: DPParams, T, seed):
+def interp_guess(T, N, dt, xmax, vmax, amax, k_turn, seed):
+    """Плавна квінтична інтерполяція θ1: π→0, θ2: π→2πk із синусоїдальним розгойдуванням візка."""
+    rng = np.random.default_rng(seed)
+    u = np.linspace(0.0, 1.0, N + 1)
+    sm = u ** 3 * (10.0 - 15.0 * u + 6.0 * u ** 2)
+    amp = min(xmax * 0.85, rng.uniform(0.14, 0.22))
+    freq_m = rng.uniform(2.0, 4.0)
+    phase = rng.uniform(-0.4, 0.4)
+    w1_bump = rng.uniform(-0.35, 0.35)
+    w2_bump = rng.uniform(-0.45, 0.45)
+
+    Xg = np.zeros((7, N + 1))
+    Xg[0] = np.clip(amp * np.sin(freq_m * np.pi * u + phase) * np.sin(np.pi * u), -xmax, xmax)
+    Xg[1] = np.pi * (1.0 - sm) + w1_bump * np.sin(np.pi * u)
+    Xg[2] = np.pi + (2.0 * np.pi * k_turn - np.pi) * sm + w2_bump * np.sin(2.0 * np.pi * u)
+    Xg[3] = np.clip(np.gradient(Xg[0], dt), -vmax, vmax)
+    Xg[4] = np.gradient(Xg[1], dt)
+    Xg[5] = np.gradient(Xg[2], dt)
+    Xg[6] = np.clip(np.gradient(Xg[3], dt), -amax, amax)
+    Ug = np.clip(np.diff(Xg[6]) / dt, -J_MAX, J_MAX)[None]
+    return Xg, Ug
+
+
+def pump_guess(p: DPParams, T, N, dt, xmax, vmax, amax, seed):
     """Накачка енергії з центруванням візка — фізично послідовне наближення."""
     rng = np.random.default_rng(seed)
-    kp, kx = rng.uniform(20, 80), rng.uniform(5, 20)
-    N = int(round(T / OPT_DT))
-    s = np.array([0, np.pi + 0.02 * rng.standard_normal(), np.pi, 0, 0, 0, 0.0])
+    kp, kx = rng.uniform(15, 65), rng.uniform(5, 18)
+    s = np.array([0.0, np.pi + 0.02 * rng.standard_normal(), np.pi, 0.0, 0.0, 0.0, 0.0])
     S, U = [s.copy()], []
     e_top = 0.0
     for k in range(N):
         ph = p.ga1 * np.cos(s[1]) * s[4] + p.ga2 * np.cos(s[2]) * s[5]
         e = (0.5 * (p.J1 * s[4] ** 2 + p.J2 * s[5] ** 2) + p.c12 * np.cos(s[1] - s[2]) * s[4] * s[5]
-             + p.G1 * (np.cos(s[1]) - 1) + p.G2 * (np.cos(s[2]) - 1))
-        kick = 0.3 * np.sin(5.0 * k * OPT_DT) * (k * OPT_DT < 0.6)
-        at = np.clip(kp * ph * np.sign(e_top - e) - kx * s[0] - 2 * np.sqrt(kx) * s[3] + kick,
-                     -A_MAX, A_MAX)
-        j = np.clip((at - s[6]) / OPT_DT, -J_MAX, J_MAX)
+             + p.G1 * (np.cos(s[1]) - 1.0) + p.G2 * (np.cos(s[2]) - 1.0))
+        kick = 0.35 * np.sin(5.0 * k * dt) * (k * dt < 0.65)
+        at = np.clip(kp * ph * np.sign(e_top - e) - kx * s[0] - 2.0 * np.sqrt(kx) * s[3] + kick,
+                     -amax, amax)
+        j = np.clip((at - s[6]) / dt, -J_MAX, J_MAX)
         U.append(j)
-        for _ in range(10):
-            h = OPT_DT / 10
+        sub = 6
+        h = dt / sub
+        for _ in range(sub):
             a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], coulomb=COULOMB)
             s = s + h * np.array([s[3], s[4], s[5], s[6], a1, a2, j])
-        s[3] = np.clip(s[3], -V_MAX, V_MAX)
-        s[0] = np.clip(s[0], -X_MAX, X_MAX)
+        s[3] = np.clip(s[3], -vmax, vmax)
+        s[0] = np.clip(s[0], -xmax, xmax)
         S.append(s.copy())
     return np.array(S).T, np.array(U)[None]
 
 
-def _build(p, N, dt, hard, W, X0, U0, th2_end=0.0):
+def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200):
     f = _f_casadi(p)
     o = ca.Opti()
     X = o.variable(7, N + 1)
     U = o.variable(1, N)
-    for k in range(N):
-        s, j = X[:, k], U[0, k]
-        k1 = f(s, j)
-        k2 = f(s + dt / 2 * k1, j)
-        k3 = f(s + dt / 2 * k2, j)
-        k4 = f(s + dt * k3, j)
-        o.subject_to(X[:, k + 1] == s + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4))
+
+    # Векторизований RK4 через map(N) — у рази швидший за Python-цикл при побудові графу
+    sk = X[:, :-1]
+    jk = U[0, :]
+    f_map = f.map(N)
+    k1 = f_map(sk, jk)
+    k2 = f_map(sk + dt / 2.0 * k1, jk)
+    k3 = f_map(sk + dt / 2.0 * k2, jk)
+    k4 = f_map(sk + dt * k3, jk)
+    o.subject_to(X[:, 1:] == sk + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
+
     o.subject_to(X[:, 0] == ca.DM([0, np.pi, np.pi, 0, 0, 0, 0]))
     if hard:
         o.subject_to(X[:, N] - ca.DM([0, 0, th2_end, 0, 0, 0, 0]) == 0)
     o.subject_to(o.bounded(-X_MAX, X[0, :], X_MAX))
-    o.subject_to(o.bounded(-V_MAX, X[3, :], V_MAX))
+    o.subject_to(o.bounded(-vmax, X[3, :], vmax))
     o.subject_to(o.bounded(-A_MAX, X[6, :], A_MAX))
     o.subject_to(o.bounded(-J_MAX, U, J_MAX))
     o.subject_to(o.bounded(-TH1_MAX, X[1, :], TH1_MAX))
-    o.subject_to(o.bounded(-W_REL_MAX, X[5, :] - X[4, :], W_REL_MAX))
-    cost = dt * (ca.sumsqr(X[6, :]) + 0.001 * ca.sumsqr(U) + 20.0 * ca.sumsqr(X[0, :])
-                 + W_REL_COST * ca.sumsqr(X[5, :] - X[4, :]))
+    o.subject_to(o.bounded(-wrel_max, X[5, :] - X[4, :], wrel_max))
+    cost = dt * (
+        ca.sumsqr(X[6, :])
+        + 0.001 * ca.sumsqr(U)
+        + 15.0 * ca.sumsqr(X[0, :])
+        + W_REL_COST * ca.sumsqr(X[5, :] - X[4, :])
+        + W2_COST * ca.sumsqr(X[5, :])
+    )
     if not hard:
-        term = ca.vertcat(X[0, N], X[1, N], ca.sin(X[2, N]), 1 - ca.cos(X[2, N]), X[3, N],
-                          X[4, N], X[5, N], X[6, N])
+        term = ca.vertcat(X[0, N], X[1, N], ca.sin(X[2, N]), 1.0 - ca.cos(X[2, N]),
+                          X[3, N], X[4, N], X[5, N], X[6, N])
         cost = cost + W * ca.sumsqr(term)
     o.minimize(cost)
     o.set_initial(X, X0)
     o.set_initial(U, U0)
     o.solver("ipopt", {"ipopt.print_level": 0, "print_time": 0, "ipopt.sb": "yes",
-                       "ipopt.max_iter": 2000})
+                       "ipopt.max_iter": max_iter})
     return o, X, U, cost
 
 
 def solve_seed(args):
-    """Один seed (окремий процес). Повертає dict з розв'язком або причиною невдачі."""
-    pdict, T, seed = args
+    """Один кандидат (окремий процес). Повертає dict з розв'язком або причиною невдачі."""
+    pdict, T, vmax, wrel_max, kind, k_turn, seed = args
     p = DPParams(**pdict)
     N = int(round(T / OPT_DT))
     dt = T / N
     t0 = time.time()
-    Xg, Ug = initial_guess(p, T, seed)
+    if kind == "interp":
+        Xg, Ug = interp_guess(T, N, dt, X_MAX, vmax, A_MAX, k_turn, seed)
+    else:
+        Xg, Ug = pump_guess(p, T, N, dt, X_MAX, vmax, A_MAX, seed)
+
+    label = f"T={T:.1f} v≤{vmax:.2f} {kind}(k={k_turn:+d})#{seed}"
     try:
+        # Для interp спершу пробуємо прямий жорсткий розв'язок (сходиться за ~2–12 с)
+        if kind == "interp":
+            try:
+                o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max, 2.0 * np.pi * k_turn, max_iter=900)
+                sol = o.solve()
+                S = np.array(sol.value(X))
+                return {"ok": True, "label": label, "seed": seed, "cost": float(sol.value(cost)),
+                        "dt": dt, "S": S, "U": np.atleast_1d(sol.value(U)), "sec": time.time() - t0}
+            except RuntimeError:
+                pass
+
         for W in (10.0, 1e3, 1e5):
-            o, X, U, _ = _build(p, N, dt, False, W, Xg, Ug)
+            o, X, U, _ = _build(p, N, dt, False, W, Xg, Ug, vmax, wrel_max, max_iter=700)
             try:
                 sol = o.solve()
                 Xg, Ug = sol.value(X), np.atleast_2d(sol.value(U))
             except RuntimeError:
                 Xg, Ug = o.debug.value(X), np.atleast_2d(o.debug.value(U))
-        th2_end = 2 * np.pi * round(Xg[2, -1] / (2 * np.pi))
-        o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, th2_end)
+        th2_end = 2.0 * np.pi * round(Xg[2, -1] / (2.0 * np.pi))
+        o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max, th2_end, max_iter=700)
         sol = o.solve()
-        return {"ok": True, "seed": seed, "cost": float(sol.value(cost)), "dt": dt,
-                "S": np.array(sol.value(X)), "U": np.atleast_1d(sol.value(U)),
-                "sec": time.time() - t0}
+        S = np.array(sol.value(X))
+        return {"ok": True, "label": label, "seed": seed, "cost": float(sol.value(cost)),
+                "dt": dt, "S": S, "U": np.atleast_1d(sol.value(U)), "sec": time.time() - t0}
     except RuntimeError as e:
-        return {"ok": False, "seed": seed, "err": str(e).splitlines()[0][:80],
-                "sec": time.time() - t0}
+        return {"ok": False, "label": label, "seed": seed,
+                "err": str(e).splitlines()[0][:65], "sec": time.time() - t0}
 
 
-def optimize(p: DPParams, T=None, seeds=(1, 2, 3, 4, 5, 6), workers=None, verbose=True):
+def build_jobs(pdict, T=None, seeds=None, wrel_max=W_REL_MAX):
+    if T is not None:
+        jobs = []
+        turns = (0, -1, 1)
+        for idx, s in enumerate(seeds):
+            kind = "interp" if idx % 4 != 3 else "pump"
+            kt = turns[idx % 3]
+            jobs.append((pdict, float(T), V_MAX, wrel_max, kind, kt, s))
+        return jobs
+
+    if V_MAX > 0.60:  # пів-кроку (V_DRIVE = 0.95 м/с)
+        specs = [
+            (4.5, V_MAX, "interp", 0, 11), (4.5, V_MAX, "interp", 0, 12),
+            (4.5, V_MAX, "interp", -1, 13), (4.5, V_MAX, "interp", 1, 14),
+            (5.0, V_MAX, "interp", 0, 21), (5.0, V_MAX, "interp", 0, 22),
+            (5.0, V_MAX, "interp", -1, 23), (5.0, V_MAX, "interp", 1, 24),
+            (5.0, V_MAX, "pump", 0, 25), (5.0, V_MAX, "pump", 0, 26),
+            (5.5, 0.65, "interp", 0, 31), (5.5, 0.65, "interp", 0, 32),
+            (5.5, 0.65, "interp", -1, 33), (5.5, 0.65, "interp", 1, 34),
+            (6.0, 0.55, "interp", 0, 41), (6.0, 0.55, "interp", 0, 42),
+            (6.0, 0.55, "interp", -1, 43), (6.0, 0.55, "interp", 1, 44),
+        ]
+    else:  # 1/8 мікрокроку (V_DRIVE = 0.683 м/с)
+        specs = [
+            (6.0, V_MAX, "interp", 0, 51), (6.0, V_MAX, "interp", 0, 52),
+            (6.0, V_MAX, "interp", -1, 53), (6.0, V_MAX, "interp", 1, 54),
+            (6.5, V_MAX, "interp", 0, 61), (6.5, V_MAX, "interp", -1, 62),
+            (6.5, V_MAX, "interp", 1, 63), (6.5, V_MAX, "pump", 0, 64),
+            (7.0, V_MAX, "interp", 0, 71), (7.0, V_MAX, "interp", -1, 72),
+            (7.0, V_MAX, "interp", 1, 73), (7.0, V_MAX, "pump", 0, 74),
+        ]
+    return [(pdict, t, vm, wrel_max, kd, kt, sd) for t, vm, kd, kt, sd in specs]
+
+
+def optimize(p: DPParams, T=None, seeds=(1, 2, 3, 4, 5, 6), workers=None, verbose=True, wrel_max=W_REL_MAX):
     if ca is None:
         raise RuntimeError("casadi не встановлено: pip install casadi")
-    T = T_TOTAL if T is None else T
-    from dataclasses import asdict
-
     pdict = asdict(p)
-    jobs = [(pdict, T, s) for s in seeds]
+    jobs = build_jobs(pdict, T=T, seeds=seeds, wrel_max=wrel_max)
     workers = workers or min(len(jobs), os.cpu_count() or 1)
     found = []
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        for r in ex.map(solve_seed, jobs):
+    ctx = mp.get_context("fork") if hasattr(mp, "get_context") else None
+    kw = {"mp_context": ctx} if ctx is not None else {}
+    with ProcessPoolExecutor(max_workers=workers, **kw) as ex:
+        futs = [ex.submit(solve_seed, j) for j in jobs]
+        for fut in as_completed(futs):
+            r = fut.result()
             if verbose:
-                msg = f"cost={r['cost']:.3f}" if r["ok"] else f"не зійшовся ({r['err']})"
-                print(f"  seed {r['seed']}: {msg}  [{r['sec']:.0f} с]", flush=True)
+                if r["ok"]:
+                    S = r["S"]
+                    wr = np.abs(S[5] - S[4]).max()
+                    vm = np.abs(S[3]).max()
+                    msg = f"cost={r['cost']:.2f}, max|ω_rel|={wr:.1f}, max|v|={vm:.2f}"
+                else:
+                    msg = f"не зійшовся ({r['err']})"
+                print(f"  {r['label']:<28s}: {msg}  [{r['sec']:.1f} с]", flush=True)
             if r["ok"]:
                 found.append(r)
     if not found:
-        raise RuntimeError("жоден seed не дав розв'язку — збільшіть T або кількість seed")
+        raise RuntimeError("жоден кандидат не дав розв'язку — збільшіть T або кількість seed")
     return found
 
 
 # -----------------------------------------------------------------------------
-# Відбір кандидатів за НАДІЙНІСТЮ: мінімальна "вартість" ще не означає, що
-# TVLQR дотягне маятник до верху, коли модель трохи неточна. Кожен кандидат
-# проганяється (Python, нелінійна модель + TVLQR + межі приводу) на кількох
-# спотворених моделях; виграє той, що найчастіше доходить у зону захоплення.
+# Відбір кандидатів за НАДІЙНІСТЮ в повній SIL-симуляції прошивки:
+# C-модель стенду (dp_plant_sim.c з квантуванням, люфтом, τ_act) + точний
+# оцінювач RK4 (α/β/γ, v_act) + lead a_ref + 1.0 с LQR-балансу після перехоплення.
 # -----------------------------------------------------------------------------
 ROBUST_VARIANTS = [
-    {}, {"G": 0.98}, {"G": 1.02}, {"G": 0.97}, {"G": 1.03}, {"J1": 1.03}, {"J1": 0.97},
-    {"J2": 1.03}, {"J2": 0.97}, {"c12": 1.03}, {"c12": 0.97}, {"fric": 3.0},
-    {"kappa": 0.95}, {"kappa": 1.05},  # привід (пропущені кроки / неточний STEPS_PER_METER)
+    ("номінал", {}),
+    ("G ×0.96", {"G": 0.96}), ("G ×0.97", {"G": 0.97}), ("G ×0.98", {"G": 0.98}),
+    ("G ×1.02", {"G": 1.02}), ("G ×1.03", {"G": 1.03}), ("G ×1.04", {"G": 1.04}),
+    ("J1 ×0.97", {"J1": 0.97}), ("J1 ×1.03", {"J1": 1.03}),
+    ("J2 ×0.97", {"J2": 0.97}), ("J2 ×1.03", {"J2": 1.03}),
+    ("c12 ×0.97", {"c12": 0.97}), ("c12 ×1.03", {"c12": 1.03}),
+    ("тертя ×3", {"fric": 3.0}),
+    ("опір ×0.5", {"drag": 0.5}), ("опір ×0.7", {"drag": 0.7}),
+    ("опір ×1.3", {"drag": 1.3}), ("опір ×1.5", {"drag": 1.5}), ("опір ×2.0", {"drag": 2.0}),
+    ("κ ×0.95", {"kappa": 0.95}), ("κ ×1.05", {"kappa": 1.05}),
+    ("τ = 8 мс", {"tau_abs": 0.008}),
+    ("люфт 0.5 мм", {"backlash_m": 0.0005}), ("люфт 1.0 мм", {"backlash_m": 0.001}),
 ]
 
 
-def _perturb(p: DPParams, v: dict) -> DPParams:
-    import copy as _copy
-
+def _perturb(p: DPParams, v: dict):
     q = _copy.deepcopy(p)
+    backlash_m = 0.0
     for k, f in v.items():
         if k == "G":
             q.G1 *= f
@@ -234,70 +329,247 @@ def _perturb(p: DPParams, v: dict) -> DPParams:
         elif k == "fric":
             q.d1 *= f
             q.d2 *= f
+            q.c1 *= f
+            q.c2 *= f
+        elif k == "drag":
+            q.q1 *= f
+            q.q2 *= f
+        elif k == "tau_abs":
+            q.tau_act = f
+        elif k == "backlash_m":
+            backlash_m = f
         else:
             setattr(q, k, getattr(q, k) * f)
-    return q
+    return q, backlash_m
 
 
-def closed_loop_ok(p_true: DPParams, fine, K_fine, dt):
-    """Відстеження траєкторії з TVLQR на "справжній" моделі p_true. True — дійшов у зону захоплення."""
-    v_max, a_max = V_DRIVE, HW["SWINGUP_MAX_ACCEL"]
-    s = fine[:6, 0].copy()
-    s[1] += 0.005
+def _wrap_pi(a: float) -> float:
+    return math.remainder(a, 2.0 * math.pi)
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def _model_acc_scalar(p: DPParams, th1: float, th2: float, w1: float, w2: float, a: float):
+    d = th1 - th2
+    sd = math.sin(d)
+    cd = math.cos(d)
+    wr = w2 - w1
+    r1 = p.G1 * math.sin(th1) + p.ga1 * a * math.cos(th1) - p.c12 * sd * w2 * w2 - p.d1 * w1 + p.d2 * wr - p.q1 * w1 * abs(w1)
+    r2 = p.G2 * math.sin(th2) + p.ga2 * a * math.cos(th2) + p.c12 * sd * w1 * w1 - p.d2 * wr - p.q2 * w2 * abs(w2)
+    m12 = p.c12 * cd
+    det = p.J1 * p.J2 - m12 * m12
+    return (p.J2 * r1 - m12 * r2) / det, (p.J1 * r2 - m12 * r1) / det
+
+
+def _rk4_predict(p: DPParams, th1: float, th2: float, w1: float, w2: float, b1: float, b2: float, a: float, dt: float):
+    def deriv(s0, s1, s2, s3):
+        a1, a2 = _model_acc_scalar(p, s0, s1, s2, s3, a)
+        return s2, s3, a1 + b1, a2 + b2
+
+    h = 0.5 * dt
+    k1 = deriv(th1, th2, w1, w2)
+    k2 = deriv(th1 + h * k1[0], th2 + h * k1[1], w1 + h * k1[2], w2 + h * k1[3])
+    k3 = deriv(th1 + h * k2[0], th2 + h * k2[1], w1 + h * k2[2], w2 + h * k2[3])
+    k4 = deriv(th1 + dt * k3[0], th2 + dt * k3[1], w1 + dt * k3[2], w2 + dt * k3[3])
+    c6 = dt / 6.0
+    return (
+        th1 + c6 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]),
+        th2 + c6 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1]),
+        w1 + c6 * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]),
+        w2 + c6 * (k1[3] + 2.0 * k2[3] + 2.0 * k3[3] + k4[3]),
+    )
+
+
+def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, backlash_m=0.0):
+    """
+    Повна перевірка підйому та утримання балансу (1.0 с) у замкненому контурі:
+    C-модель стенду (dp_plant_sim.c) + контур 500 Гц, ідентичний dp_controller.c.
+    """
+    pl = cl.Plant(p_true)
+    pl.reset(0.0, float(fine[1, 0]) + 0.005, float(fine[2, 0]), 0.0, 0.0, 0, 0)
+    if backlash_m > 0.0:
+        pl.set_backlash(backlash_m)
+
+    rpt1 = HW["ENC1_RAD_PER_TICK"]
+    rpt2 = HW["ENC2_RAD_PER_TICK"]
+    enc1_dir = HW["ENC1_DIR"]
+    enc2_dir = HW["ENC2_DIR"]
+    spm = HW["STEPS_PER_METER"]
+    min_freq = HW["MIN_STEP_FREQ"]
+    v_step_max = HW["MAX_STEP_FREQ_HZ"] / spm
+    v_max_hw = HW["MAX_CART_VELOCITY"]
+    est_a, est_b, est_g = HW["EST_ALPHA"], HW["EST_BETA"], HW["EST_GAMMA"]
+    est_g_sw = HW["EST_GAMMA_SWINGUP"]
+    est_bmax = HW["EST_BIAS_MAX"]
+    sw_amax = HW["SWINGUP_MAX_ACCEL"]
+    bal_amax = HW["MAX_CART_ACCEL"]
+    bal_vmax = HW["BALANCE_MAX_VELOCITY"]
+    x_abort = HW["X_SWINGUP_ABORT_M"]
+    x_soft = HW["X_SOFT_LIMIT_M"]
+    x_down = HW["X_DOWN_LIMIT_M"]
+    catch_frac = HW["SWINGUP_CATCH_FRACTION"]
+    c_th1, c_th2, c_rel = HW["CATCH_TH1"], HW["CATCH_TH2"], HW["CATCH_REL"]
+    c_w1, c_w2 = HW["CATCH_W1"], HW["CATCH_W2"]
+    fall_th1, fall_th2 = HW["FALL_TH1"], HW["FALL_TH2"]
+    max_e1, max_e2 = HW["SWINGUP_MAX_TH1_ERR"], HW["SWINGUP_MAX_TH2_ERR"]
+    tw_abort = HW["SWINGUP_TWIST_ABORT_RAD"]
+    i_clamp = HW["BALANCE_I_CLAMP"]
+
     n = fine.shape[1]
-    for k in range(n - 1):
-        e = s - fine[:6, k]
-        e[2] = np.angle(np.exp(1j * e[2]))
-        a = float(np.clip(fine[6, k] - K_fine[k] @ e, -a_max, a_max))
-        if abs(s[3] + a * dt) > v_max:
-            a = (np.sign(s[3]) * v_max - s[3]) / dt
-        h = dt / 2
-        for _ in range(2):
-            def f(y):
-                a1, a2 = dp_acc(p_true, y[1], y[2], y[4], y[5], a)
-                return np.array([y[3], y[4], y[5], a, a1, a2])
-            k1 = f(s)
-            k2 = f(s + h / 2 * k1)
-            k3 = f(s + h / 2 * k2)
-            k4 = f(s + h * k3)
-            s = s + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
-        if abs(s[0]) > HW["X_SWINGUP_ABORT_M"] or abs(s[1]) > HW["SWINGUP_TWIST_ABORT_RAD"]:
-            return False
-        if abs(s[1] - fine[1, k + 1]) > HW["SWINGUP_MAX_TH1_ERR"]:
-            return False
-    th2 = np.angle(np.exp(1j * s[2]))
-    return abs(s[1]) < HW["CATCH_TH1"] and abs(th2) < HW["CATCH_TH2"] and abs(s[4]) < 2 * HW["CATCH_W1"]
+    T_sw = (n - 1) * dt
+    t_lead = p_ctrl.tau_act + 0.5 * dt
+    alpha_act = (1.0 - math.exp(-dt / p_ctrl.tau_act)) if p_ctrl.tau_act > 1e-4 else 1.0
+
+    eth1 = float(fine[1, 0])
+    eth2 = float(fine[2, 0])
+    ew1 = ew2 = eb1 = eb2 = 0.0
+    v_cmd = v_act_est = 0.0
+    swing_t = 0.0
+    balancing = False
+    bal_steps = 0
+    bal_need = int(round(1.0 / dt))
+    x_int = 0.0
+    max_steps = n + bal_need + 10
+
+    for _ in range(max_steps):
+        st = pl.get()
+        x_meas = st["x_meas"]
+        v_eff = 0.0 if abs(v_cmd) * spm < min_freq else v_cmd
+        v_act_new = v_act_est + alpha_act * (v_eff - v_act_est)
+        a_act = (v_act_new - v_act_est) / dt
+        v_act_est = v_act_new
+
+        m1 = math.pi + enc1_dir * st["ticks1"] * rpt1
+        m2 = m1 + enc2_dir * st["ticks2"] * rpt2
+        p1, p2, pw1, pw2 = _rk4_predict(p_ctrl, eth1, eth2, ew1, ew2, eb1, eb2, a_act, dt)
+        r1 = m1 - p1
+        r2 = m2 - p2
+        eth1 = p1 + est_a * r1
+        ew1 = pw1 + (est_b / dt) * r1
+        eth2 = p2 + est_a * r2
+        ew2 = pw2 + (est_b / dt) * r2
+        gam = est_g if balancing else est_g_sw
+        eb1 = _clamp(eb1 + (gam / (dt * dt)) * r1, -est_bmax, est_bmax)
+        eb2 = _clamp(eb2 + (gam / (dt * dt)) * r2, -est_bmax, est_bmax)
+        th2_w = _wrap_pi(eth2)
+
+        if not balancing and swing_t > catch_frac * T_sw:
+            if (abs(eth1) < c_th1 and abs(th2_w) < c_th2
+                    and abs(_wrap_pi(eth2 - eth1)) < c_rel
+                    and abs(ew1) < c_w1 and abs(ew2) < c_w2 and abs(x_meas) < x_down):
+                balancing = True
+                x_int = 0.0
+
+        if not balancing:
+            s_idx = swing_t / dt
+            i = min(int(s_idx), n - 2)
+            f = 1.0 if int(s_idx) >= n - 1 else (s_idx - i)
+            rp = fine[:, i] + f * (fine[:, i + 1] - fine[:, i])
+            kp = K_fine[i] + f * (K_fine[i + 1] - K_fine[i])
+
+            sf = _clamp((swing_t + t_lead) / dt, 0.0, float(n - 1))
+            jf = min(int(sf), n - 2)
+            ff = 1.0 if int(sf) >= n - 1 else (sf - jf)
+            a_ff = float(fine[6, jf] + ff * (fine[6, jf + 1] - fine[6, jf]))
+
+            e0 = x_meas - float(rp[0])
+            e1 = eth1 - float(rp[1])
+            e2 = _wrap_pi(eth2 - float(rp[2]))
+            e3 = v_cmd - float(rp[3])
+            e4 = ew1 - float(rp[4])
+            e5 = ew2 - float(rp[5])
+            a_cmd = a_ff - (
+                float(kp[0]) * e0 + float(kp[1]) * e1 + float(kp[2]) * e2
+                + float(kp[3]) * e3 + float(kp[4]) * e4 + float(kp[5]) * e5
+            )
+            a_cmd = _clamp(a_cmd, -sw_amax, sw_amax)
+            a_lim = sw_amax
+            v_target = _clamp(v_cmd + a_cmd * dt, -v_max_hw, v_max_hw)
+            lo, hi = -x_abort, x_abort
+            swing_t += dt
+
+            if (abs(x_meas) > x_abort - 0.005 or abs(e1) > max_e1
+                    or abs(e2) > max_e2 or abs(eth1) > tw_abort or swing_t >= T_sw):
+                return False
+        else:
+            x_int = _clamp(x_int + x_meas * dt, -i_clamp, i_clamp)
+            a_cmd = -(
+                float(K_bal[0]) * x_meas + float(K_bal[1]) * eth1 + float(K_bal[2]) * th2_w
+                + float(K_bal[3]) * v_cmd + float(K_bal[4]) * ew1 + float(K_bal[5]) * ew2
+                + float(K_bal[6]) * x_int
+            )
+            a_cmd = _clamp(a_cmd, -bal_amax, bal_amax)
+            a_lim = bal_amax
+            v_target = _clamp(v_cmd + a_cmd * dt, -bal_vmax, bal_vmax)
+            lo, hi = -x_soft, x_soft
+            if abs(eth1) > fall_th1 or abs(th2_w) > fall_th2 or abs(x_meas) > x_soft - 0.005:
+                return False
+            bal_steps += 1
+            if bal_steps >= bal_need:
+                return True
+
+        d_hi = hi - x_meas
+        d_lo = x_meas - lo
+        v_hi = math.sqrt(2.0 * 0.8 * a_lim * d_hi) if d_hi > 0.0 else 0.0
+        v_lo = math.sqrt(2.0 * 0.8 * a_lim * d_lo) if d_lo > 0.0 else 0.0
+        v_target = _clamp(v_target, -v_lo, v_hi)
+        v_target = _clamp(v_target, -min(v_max_hw, v_step_max), min(v_max_hw, v_step_max))
+        v_cmd = v_cmd + _clamp(v_target - v_cmd, -a_lim * dt, a_lim * dt)
+        pl.step(v_cmd, 0, dt)
+    return False
 
 
-def robustness(p: DPParams, fine, dt):
-    K_fine = tvlqr(p, fine, dt)
-    return sum(closed_loop_ok(_perturb(p, v), fine, K_fine, dt) for v in ROBUST_VARIANTS)
+def robustness(p: DPParams, fine, dt, K_fine=None, return_failed=False):
+    if K_fine is None:
+        K_fine = tvlqr(p, fine, dt)
+    K_bal = balance_gains(p, dt)
+    passed, failed = 0, []
+    for name, spec in ROBUST_VARIANTS:
+        q, backlash = _perturb(p, spec)
+        if closed_loop_ok(q, fine, K_fine, dt, p, K_bal, backlash_m=backlash):
+            passed += 1
+        else:
+            failed.append(name)
+    return (passed, failed) if return_failed else passed
 
 
-def pick_robust(p: DPParams, found, ctrl_dt, verbose=True):
+def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, replace=False):
     best = None
-    if NPZ_PATH.exists():
-        # Поточна траєкторія — теж кандидат: генератор не має її погіршити
+    if NPZ_PATH.exists() and not replace:
         try:
             fine0 = np.load(NPZ_PATH)["fine"]
-            score0 = robustness(p, fine0, ctrl_dt)
-            if verbose:
-                print(f"  поточна траєкторія: надійність {score0}/{len(ROBUST_VARIANTS)}", flush=True)
-            best = ((score0, 0.0), fine0, None)
-        except Exception:  # noqa: BLE001 — пошкоджений/старий формат — просто ігноруємо
+            wr0 = float(np.abs(fine0[5] - fine0[4]).max())
+            vm0 = float(np.abs(fine0[3]).max())
+            if wr0 > wrel_max + 0.5 or vm0 > V_MAX + 0.02:
+                if verbose:
+                    print(f"  поточну траєкторію ігноровано (max|ω_rel|={wr0:.1f}>{wrel_max:.0f} "
+                          f"або max|v|={vm0:.2f}>{V_MAX:.2f})", flush=True)
+            else:
+                score0, _ = robustness(p, fine0, ctrl_dt, return_failed=True)
+                if verbose:
+                    print(f"  поточна траєкторія: надійність {score0}/{len(ROBUST_VARIANTS)}", flush=True)
+                best = ((score0, -round(wr0, 1), -round(vm0, 2), 0.0), fine0, None)
+        except Exception:  # noqa: BLE001
             best = None
+
     for r in found:
         fine = resample_fine(p, r["dt"], r["S"], r["U"], ctrl_dt)
-        score = robustness(p, fine, ctrl_dt)
+        score, failed = robustness(p, fine, ctrl_dt, return_failed=True)
+        wr_max = float(np.abs(fine[5] - fine[4]).max())
+        v_max = float(np.abs(fine[3]).max())
+        key = (score, -round(wr_max, 1), -round(v_max, 2), -r["cost"])
         if verbose:
-            print(f"  seed {r['seed']}: cost={r['cost']:.2f}, надійність {score}/{len(ROBUST_VARIANTS)} "
-                  f"(модель ±2–3%, тертя ×3, κ ±5%)", flush=True)
-        key = (score, -r["cost"])
+            f_txt = f" [впали: {', '.join(failed)}]" if failed else ""
+            print(f"  {r['label']:<28s}: надійність {score:2d}/{len(ROBUST_VARIANTS)}, "
+                  f"max|ω_rel|={wr_max:4.1f}, max|v|={v_max:.2f}{f_txt}", flush=True)
         if best is None or key > best[0]:
             best = (key, fine, r)
+
     if verbose:
-        print("  обрано: " + ("поточну траєкторію (нові не надійніші)" if best[2] is None
-                              else f"seed {best[2]['seed']}"), flush=True)
+        chosen = "поточну траєкторію (нові не кращі)" if best[2] is None else best[2]["label"]
+        print(f"  обрано: {chosen}", flush=True)
     return best[1]
 
 
@@ -328,7 +600,7 @@ def tvlqr(p: DPParams, ref, dt):
     """Дискретний TVLQR уздовж траєкторії (точна лінеаризація CasADi). K[k] — 6 коеф."""
     s = ca.SX.sym("s", 6)
     a = ca.SX.sym("a")
-    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], a, ca.sin, ca.cos, ca.tanh, coulomb=COULOMB)
+    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], a, ca.sin, ca.cos, ca.tanh, coulomb=COULOMB, sqrt=ca.sqrt)
     fc = ca.vertcat(s[3], s[4], s[5], a, a1, a2)
     jac = ca.Function("lin_ab", [s, a], [ca.jacobian(fc, s), ca.jacobian(fc, a)])
     _, P = terminal_cost_6state(p, dt)
@@ -338,12 +610,11 @@ def tvlqr(p: DPParams, ref, dt):
     for k in range(n - 1, -1, -1):
         Ac, Bc = (np.array(m) for m in jac(ref[:6, k], ref[6, k]))
         if TVLQR_DISCRETIZATION == "expm":
-            # Точна дискретизація (ZOH): exp([[A, B], [0, 0]]·dt) = [[Ad, Bd], [0, I]]
             M = np.zeros((7, 7))
             M[:6, :6], M[:6, 6:] = Ac * dt, Bc * dt
             E = scipy.linalg.expm(M)
             Ad, Bd = E[:6, :6], E[:6, 6:]
-        else:  # "taylor2": перші члени ряду експоненти
+        else:
             Ad = I6 + Ac * dt + Ac @ Ac * dt * dt / 2
             Bd = Bc * dt + Ac @ Bc * dt * dt / 2
         K = np.linalg.solve(TV_R + Bd.T @ P @ Bd, Bd.T @ P @ Ad)
@@ -355,6 +626,7 @@ def tvlqr(p: DPParams, ref, dt):
 
 def export_header(t, ref, K, path=HEADER_PATH):
     n = len(t)
+    v_max_ref = float(np.abs(ref[3]).max())
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("// АВТОГЕНЕРОВАНО double_pendulum/mpc_generator.py — НЕ РЕДАГУВАТИ\n")
         fh.write("// Підйом подвійного маятника + TVLQR: a = a_ref - K·(s - s_ref),\n")
@@ -364,7 +636,7 @@ def export_header(t, ref, K, path=HEADER_PATH):
         fh.write(f"#define DP_SWING_DT {STORE_DT:.4f}f\n")
         fh.write(f"#define DP_SWING_T {t[-1]:.4f}f\n")
         fh.write(f"#define DP_SWING_X_MAX {X_MAX:.3f}f\n")
-        fh.write(f"#define DP_SWING_V_MAX {V_MAX:.3f}f\n")
+        fh.write(f"#define DP_SWING_V_MAX {v_max_ref:.3f}f\n")
         fh.write(f"#define DP_SWING_A_MAX {A_MAX:.3f}f\n")
         fh.write(f"#define DP_SWING_TH1_MAX {TH1_MAX:.3f}f\n\n")
         fh.write("typedef struct {\n  float x, th1, th2, v, w1, w2, a;\n  float k[6];\n} dp_swing_point_t;\n\n")
@@ -379,30 +651,50 @@ def export_header(t, ref, K, path=HEADER_PATH):
         fh.write("};\n")
 
 
-def generate(p: DPParams = None, verbose=True, tvlqr_only=False, T=None, seeds=None, workers=None):
+def _print_summary(t, ref, K, score=None, failed=None):
+    end = ref[:, -1]
+    vmax_ref = float(np.abs(ref[3]).max())
+    khz = vmax_ref * HW["STEPS_PER_METER"] / 1000.0
+    turns = (end[2] - np.pi) / (2.0 * np.pi)
+    flash_kb = len(t) * 13 * 4 / 1024.0
+    if score is not None:
+        f_txt = f" (впали: {', '.join(failed)})" if failed else " (усі пройдено!)"
+        print(f"Надійність (SIL, 24 збурені моделі): {score}/{len(ROBUST_VARIANTS)}{f_txt}")
+    print(f"T={t[-1]:.2f} с ({len(t)} вузлів @ {1.0/STORE_DT:.0f} Гц, ~{flash_kb:.1f} КБ флешу)")
+    print(f"max|x|={np.abs(ref[0]).max():.3f} м  max|v|={vmax_ref:.3f} м/с "
+          f"(запас {V_DRIVE - vmax_ref:.2f} м/с, пік {khz:.1f} кГц)  max|a|={np.abs(ref[6]).max():.2f} м/с²")
+    print(f"max|ω1|={np.abs(ref[4]).max():.1f} рад/с  max|ω2|={np.abs(ref[5]).max():.1f} рад/с  "
+          f"max|ω_rel|={np.abs(ref[5] - ref[4]).max():.1f} рад/с  "
+          f"θ1 ∈ [{np.degrees(ref[1].min()):.0f}°, {np.degrees(ref[1].max()):.0f}°]  оберти2={turns:+.2f}")
+    print(f"кінець: θ1={np.degrees(end[1]):+.2f}°, "
+          f"θ2={np.degrees(np.angle(np.exp(1j * end[2]))):+.2f}°, x={end[0]:+.4f}")
+    print(f"max|K| = {np.abs(K).max(axis=0).round(1)}")
+
+
+def generate(p: DPParams = None, verbose=True, tvlqr_only=False, T=None, seeds=None,
+             workers=None, wrel_max=W_REL_MAX, replace=False):
     p = p or load_params()
     ctrl_dt = HW["CTRL_DT"]
     if tvlqr_only:
         fine = np.load(NPZ_PATH)["fine"]
         return _finish(p, fine, ctrl_dt, verbose)
-    T = T or T_TOTAL
     seeds = seeds or tuple(range(1, 13))
     if verbose:
         print("=" * 74)
-        print("Оптимізація підйому ПОДВІЙНОГО маятника (кінематична модель, CasADi/IPOPT)")
-        print(f"T={T} с, |x|≤{X_MAX} м, |v|≤{V_MAX} м/с, |a|≤{A_MAX} м/с², |θ1|≤{np.degrees(TH1_MAX):.0f}°, "
-              f"seed: {list(seeds)}  (кожен seed — кілька хвилин)")
+        print("Оптимізація підйому ПОДВІЙНОГО маятника (CasADi/IPOPT + аеродинамічний опір)")
+        print(f"Режим приводу: V_DRIVE={V_DRIVE:.2f} м/с, |x|≤{X_MAX} м, |v|≤{V_MAX} м/с, "
+              f"|a|≤{A_MAX} м/с², |ω_rel|≤{wrel_max:.0f} рад/с, |θ1|≤{np.degrees(TH1_MAX):.0f}°")
         print("=" * 74)
-    found = optimize(p, T, seeds, workers, verbose)
+    found = optimize(p, T, seeds, workers, verbose, wrel_max=wrel_max)
     if verbose:
-        print("Відбір за надійністю (симуляція TVLQR на спотворених моделях) ...")
-    fine = pick_robust(p, found, ctrl_dt, verbose)
+        print("Відбір за надійністю (повна SIL-симуляція на 24 збурених моделях) ...")
+    fine = pick_robust(p, found, ctrl_dt, verbose, wrel_max=wrel_max, replace=replace)
     return _finish(p, fine, ctrl_dt, verbose)
 
 
 def _finish(p, fine, ctrl_dt, verbose):
     K_fine = tvlqr(p, fine, ctrl_dt)
-    step = int(round(STORE_DT / ctrl_dt))
+    step = max(1, int(round(STORE_DT / ctrl_dt)))
     idx = np.arange(0, fine.shape[1], step)
     t = idx * ctrl_dt
     ref = fine[:, idx]
@@ -410,31 +702,30 @@ def _finish(p, fine, ctrl_dt, verbose):
     np.savez_compressed(NPZ_PATH, t=t, ref=ref, K=K, fine=fine)
     export_header(t, ref, K)
     if verbose:
-        end = fine[:, -1]
+        sc, failed = robustness(p, fine, ctrl_dt, K_fine=K_fine, return_failed=True)
         print(f"✓ {NPZ_PATH}\n✓ {HEADER_PATH}")
-        print(f"max|x|={np.abs(ref[0]).max():.3f} м  max|v|={np.abs(ref[3]).max():.3f} м/с  "
-              f"max|a|={np.abs(ref[6]).max():.2f} м/с²  θ1 ∈ [{np.degrees(ref[1].min()):.0f}°, "
-              f"{np.degrees(ref[1].max()):.0f}°]")
-        print(f"кінець (ресемпл 500 Гц): θ1={np.degrees(end[1]):+.2f}°, "
-              f"θ2={np.degrees(np.angle(np.exp(1j * end[2]))):+.2f}°, x={end[0]:+.4f}")
-        print(f"max|K| = {np.abs(K).max(axis=0).round(1)}")
+        _print_summary(t, ref, K, sc, failed)
     return t, ref, K
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tvlqr-only", action="store_true", help="лише перерахувати TVLQR для збереженої траєкторії")
-    ap.add_argument("--T", type=float, default=None, help=f"тривалість підйому, с (типово {T_TOTAL})")
-    ap.add_argument("--seeds", type=int, default=12,
-                    help="скільки початкових наближень пробувати (сходиться ~1 з 6)")
+    ap.add_argument("--T", type=float, default=None, help=f"фіксована тривалість підйому, с (типово авто-мікс)")
+    ap.add_argument("--seeds", type=int, default=12, help="кількість кандидатів при явному --T")
+    ap.add_argument("--wrel-max", type=float, default=W_REL_MAX, help=f"макс. |ω2−ω1|, рад/с (типово {W_REL_MAX})")
+    ap.add_argument("--replace", action="store_true", help="ігнорувати поточну траєкторію при відборі")
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--check", action="store_true", help="лише оцінити надійність поточної траєкторії")
     a = ap.parse_args()
     if a.check:
         pc = load_params()
-        sc = robustness(pc, np.load(NPZ_PATH)["fine"], HW["CTRL_DT"])
-        print(f"Надійність поточної траєкторії: {sc}/{len(ROBUST_VARIANTS)} "
-              f"(модель ±2–3%, тертя ×3, κ ±5%)")
+        tr = np.load(NPZ_PATH)
+        fine = tr["fine"]
+        K_fine = tvlqr(pc, fine, HW["CTRL_DT"])
+        sc, failed = robustness(pc, fine, HW["CTRL_DT"], K_fine=K_fine, return_failed=True)
+        _print_summary(tr["t"], tr["ref"], tr["K"], sc, failed)
         sys.exit(0)
-    generate(tvlqr_only=a.tvlqr_only, T=a.T, seeds=tuple(range(1, a.seeds + 1)), workers=a.workers)
+    generate(tvlqr_only=a.tvlqr_only, T=a.T, seeds=tuple(range(1, a.seeds + 1)),
+             workers=a.workers, wrel_max=a.wrel_max, replace=a.replace)
     sys.exit(0)

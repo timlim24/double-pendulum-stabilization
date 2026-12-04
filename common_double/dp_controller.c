@@ -58,6 +58,8 @@ static void set_state(dp_t *c, dp_state_t s) {
     break;
   case DP_ST_SWINGUP:
     c->swing_t = 0.0f;
+    c->e_b1 = 0.0f;
+    c->e_b2 = 0.0f;
     // запис підйому (якщо буфер вільний): план vs факт — double_pendulum/swingup_log.py
     c->rec_active = c->sysid_buffer_free;
     c->rec_k = 0;
@@ -100,22 +102,52 @@ static float move_to(const dp_t *c, float x_goal, float v_max, float a_max) {
 }
 
 // -----------------------------------------------------------------------------
-// Модель (оцінювач): тертя лише в'язке, як у одинарного
+// Модель (оцінювач): в'язке тертя + зовнішній квадратичний опір повітря
 // -----------------------------------------------------------------------------
 void dp_model_acc(float th1, float th2, float w1, float w2, float a, float *a1, float *a2) {
   float d = th1 - th2;
   float sd = sinf(d), cd = cosf(d);
   float wr = w2 - w1;
   float r1 = DP_G1 * sinf(th1) + DP_GA1 * a * cosf(th1) - DP_C12 * sd * w2 * w2 - DP_D1 * w1 +
-             DP_D2 * wr;
-  float r2 = DP_G2 * sinf(th2) + DP_GA2 * a * cosf(th2) + DP_C12 * sd * w1 * w1 - DP_D2 * wr;
+             DP_D2 * wr - DP_Q1 * w1 * fabsf(w1);
+  float r2 = DP_G2 * sinf(th2) + DP_GA2 * a * cosf(th2) + DP_C12 * sd * w1 * w1 - DP_D2 * wr -
+             DP_Q2 * w2 * fabsf(w2);
   float m12 = DP_C12 * cd;
   float det = DP_J1 * DP_J2 - m12 * m12;
   *a1 = (DP_J2 * r1 - m12 * r2) / det;
   *a2 = (DP_J1 * r2 - m12 * r1) / det;
 }
 
-#if EST_PREDICT_EXP
+#if EST_PREDICT_RK4 || EST_PREDICT_EXP
+static void est_deriv(const float s[4], float a, float b1, float b2, float f[4]) {
+  float a1, a2;
+  dp_model_acc(s[0], s[1], s[2], s[3], a, &a1, &a2);
+  f[0] = s[2];
+  f[1] = s[3];
+  f[2] = a1 + b1;
+  f[3] = a2 + b2;
+}
+#endif
+
+#if EST_PREDICT_RK4
+static void predict_rk4(const dp_t *c, float a, float out[4]) {
+  const float dt = CTRL_DT;
+  const float s0[4] = {c->e_th1, c->e_th2, c->e_w1, c->e_w2};
+  float k1[4], k2[4], k3[4], k4[4], st[4];
+  est_deriv(s0, a, c->e_b1, c->e_b2, k1);
+  for (int i = 0; i < 4; i++)
+    st[i] = s0[i] + 0.5f * dt * k1[i];
+  est_deriv(st, a, c->e_b1, c->e_b2, k2);
+  for (int i = 0; i < 4; i++)
+    st[i] = s0[i] + 0.5f * dt * k2[i];
+  est_deriv(st, a, c->e_b1, c->e_b2, k3);
+  for (int i = 0; i < 4; i++)
+    st[i] = s0[i] + dt * k3[i];
+  est_deriv(st, a, c->e_b1, c->e_b2, k4);
+  for (int i = 0; i < 4; i++)
+    out[i] = s0[i] + (dt / 6.0f) * (k1[i] + 2.0f * k2[i] + 2.0f * k3[i] + k4[i]);
+}
+#elif EST_PREDICT_EXP
 // -----------------------------------------------------------------------------
 // Прогноз оцінювача "повною експонентою" замість Ейлера.
 // Стан s = [θ1, θ2, ω1, ω2], s' = f(s) = [ω1, ω2, α1 + b1, α2 + b2] (a — стале
@@ -125,15 +157,6 @@ void dp_model_acc(float th1, float th2, float w1, float w2, float a, float *a1, 
 // Ряд рахується множенням матриці на вектор (без повної експоненти 4×4); для
 // ||J·dt|| ≲ 0.5 сім членів дають похибку < 1e-6. J — скінченні різниці.
 // -----------------------------------------------------------------------------
-static void est_deriv(const float s[4], float a, float b1, float b2, float f[4]) {
-  float a1, a2;
-  dp_model_acc(s[0], s[1], s[2], s[3], a, &a1, &a2);
-  f[0] = s[2];
-  f[1] = s[3];
-  f[2] = a1 + b1;
-  f[3] = a2 + b2;
-}
-
 static void predict_exp(const dp_t *c, float a, float out[4]) {
   const float dt = CTRL_DT;
   const float s0[4] = {c->e_th1, c->e_th2, c->e_w1, c->e_w2};
@@ -220,6 +243,17 @@ static float meas_th1(const dp_t *c, int32_t t1) {
 
 static float meas_beta(const dp_t *c, int32_t t2) {
   return (float)ENC2_DIR * (float)(t2 - c->enc2_zero) * ENC2_RAD_PER_TICK;
+}
+
+static float swing_lerp_a(float t_q) {
+  float s = clampf(t_q / DP_SWING_DT, 0.0f, (float)(DP_SWING_N - 1));
+  int i = (int)s;
+  float f = s - (float)i;
+  if (i >= DP_SWING_N - 1) {
+    i = DP_SWING_N - 2;
+    f = 1.0f;
+  }
+  return s_dp_swing[i].a + f * (s_dp_swing[i + 1].a - s_dp_swing[i].a);
 }
 
 // -----------------------------------------------------------------------------
@@ -348,17 +382,27 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
   c->stop_right = in->stop_right;
   c->sysid_buffer_free = in->sysid_buffer_free;
   {
+    float v_eff = (fabsf(c->v) * STEPS_PER_METER < (float)MIN_STEP_FREQ) ? 0.0f : c->v;
+    float alpha_act = (DP_TAU_ACT > 1e-4f) ? (1.0f - expf(-dt / DP_TAU_ACT)) : 1.0f;
+    float v_act_new = c->v_act + alpha_act * (v_eff - c->v_act);
+    float a_act = (v_act_new - c->v_act) / dt;
+    c->v_act = v_act_new;
+
     float m1 = meas_th1(c, in->enc1_ticks);
     float m2 = m1 + meas_beta(c, in->enc2_ticks);
-#if EST_PREDICT_EXP
+#if EST_PREDICT_RK4
+    float pr[4];
+    predict_rk4(c, a_act, pr);
+    float p1 = pr[0], p2 = pr[1], pw1 = pr[2], pw2 = pr[3];
+#elif EST_PREDICT_EXP
     // Прогноз "повною експонентою" (експоненційний інтегратор), див. predict_exp()
     float pr[4];
-    predict_exp(c, c->a, pr);
+    predict_exp(c, a_act, pr);
     float p1 = pr[0], p2 = pr[1], pw1 = pr[2], pw2 = pr[3];
 #else
     // Прогноз за Ейлером: прискорення вважається сталим на кроці 2 мс
     float acc1, acc2;
-    dp_model_acc(c->e_th1, c->e_th2, c->e_w1, c->e_w2, c->a, &acc1, &acc2);
+    dp_model_acc(c->e_th1, c->e_th2, c->e_w1, c->e_w2, a_act, &acc1, &acc2);
     acc1 += c->e_b1; // повільна оцінка похибки моделі (зсув нуля, неточні параметри):
     acc2 += c->e_b2; // без неї зсув кута дає постійну похибку ω
     float p1 = c->e_th1 + c->e_w1 * dt + 0.5f * acc1 * dt * dt;
@@ -370,8 +414,9 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     c->e_w1 = pw1 + (EST_BETA / dt) * r1;
     c->e_th2 = p2 + EST_ALPHA * r2;
     c->e_w2 = pw2 + (EST_BETA / dt) * r2;
-    c->e_b1 = clampf(c->e_b1 + (EST_GAMMA / (dt * dt)) * r1, -EST_BIAS_MAX, EST_BIAS_MAX);
-    c->e_b2 = clampf(c->e_b2 + (EST_GAMMA / (dt * dt)) * r2, -EST_BIAS_MAX, EST_BIAS_MAX);
+    const float gamma = (c->state == DP_ST_SWINGUP) ? EST_GAMMA_SWINGUP : EST_GAMMA;
+    c->e_b1 = clampf(c->e_b1 + (gamma / (dt * dt)) * r1, -EST_BIAS_MAX, EST_BIAS_MAX);
+    c->e_b2 = clampf(c->e_b2 + (gamma / (dt * dt)) * r2, -EST_BIAS_MAX, EST_BIAS_MAX);
     refresh_angles(c);
   }
 
@@ -392,6 +437,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     if (signf_(c->v) == side) {
       out->hard_stop = true;
       c->v = 0.0f;
+      c->v_act = 0.0f;
     }
     if (c->state == DP_ST_HOMING_SEEK) {
       emit(out, DP_EV_HOMED, x_true, was_homed ? corr_mm : 0.0f, side);
@@ -583,7 +629,6 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     break;
 
   case DP_ST_SWINGUP: {
-    c->swing_t += dt;
     float s = c->swing_t / DP_SWING_DT;
     int i = (int)s;
     float f = s - (float)i;
@@ -601,7 +646,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     e[3] = c->v - sg * LERP(v);
     e[4] = c->w1 - sg * LERP(w1);
     e[5] = c->w2 - sg * LERP(w2);
-    a_cmd = sg * LERP(a);
+    a_cmd = sg * swing_lerp_a(c->swing_t + DP_TAU_ACT + 0.5f * dt);
     for (int j = 0; j < 6; j++)
       a_cmd -= LERP(k[j]) * e[j];
 #undef LERP
@@ -610,6 +655,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     v_target = clampf(c->v + a_cmd * dt, -MAX_CART_VELOCITY, MAX_CART_VELOCITY);
     lo = -X_SWINGUP_ABORT_M;
     hi = X_SWINGUP_ABORT_M;
+    c->swing_t += dt;
 
     if (fabsf(c->x) > X_SWINGUP_ABORT_M - 0.005f) {
       emit(out, DP_EV_SWINGUP_ABORT, 1.0f, c->swing_t, c->x);
