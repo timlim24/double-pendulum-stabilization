@@ -147,6 +147,7 @@ typedef struct {
   float e_th1, e_th2; // оцінювач: абсолютні нерозгорнуті кути
   float e_w1, e_w2;
   float e_b1, e_b2; // оцінка похибки кутового прискорення моделі (рад/с^2)
+  float th1_eq;     // оцінений кут рівноваги ланки 1 під моментом кабелю (рад)
   float x_int;
   float state_t;
   float settle_t;

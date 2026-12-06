@@ -105,7 +105,7 @@ class DPParams:
     tau_act: float = 0.0024  # запізнення приводу (с), з SysID одинарного
 
     # Ваги LQR балансу: [x, θ1, θ2, v, ω1, ω2, ∫x], R
-    lqr_q: list = field(default_factory=lambda: [40.0, 200.0, 200.0, 6.0, 5.0, 5.0, 20.0])
+    lqr_q: list = field(default_factory=lambda: [250.0, 200.0, 200.0, 30.0, 5.0, 5.0, 100.0])
     lqr_r: float = 5.0
     geometry: dict = field(default_factory=default_geometry)
     sysid_info: dict = field(default_factory=dict)
@@ -139,7 +139,7 @@ def save_params(p: DPParams, path: Path = PARAMS_JSON) -> None:
 # -----------------------------------------------------------------------------
 # Нелінійна модель (numpy або casadi)
 # -----------------------------------------------------------------------------
-def dp_acc(p: DPParams, th1, th2, w1, w2, a, sin=np.sin, cos=np.cos, tanh=np.tanh, coulomb=True, sqrt=None):
+def dp_acc(p: DPParams, th1, th2, w1, w2, a, sin=np.sin, cos=np.cos, tanh=np.tanh, coulomb=True, sqrt=None, tau1=0.0):
     d = th1 - th2
     sd, cd = sin(d), cos(d)
     wr = w2 - w1
@@ -154,7 +154,7 @@ def dp_acc(p: DPParams, th1, th2, w1, w2, a, sin=np.sin, cos=np.cos, tanh=np.tan
     else:
         abs1 = np.abs(w1)
         abs2 = np.abs(w2)
-    r1 = p.G1 * sin(th1) + p.ga1 * a * cos(th1) - p.c12 * sd * w2**2 + f1 - f2 - p.q1 * w1 * abs1
+    r1 = p.G1 * sin(th1) + p.ga1 * a * cos(th1) - p.c12 * sd * w2**2 + f1 - f2 - p.q1 * w1 * abs1 + tau1
     r2 = p.G2 * sin(th2) + p.ga2 * a * cos(th2) + p.c12 * sd * w1**2 + f2 - p.q2 * w2 * abs2
     m12 = p.c12 * cd
     det = p.J1 * p.J2 - m12 * m12

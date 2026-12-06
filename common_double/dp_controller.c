@@ -6,6 +6,10 @@
 #include "dp_params.h"
 #include "dp_swingup_trajectory.h"
 
+#ifndef DP_SWING_CABLE_TAU
+#define DP_SWING_CABLE_TAU 0.0f
+#endif
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +44,7 @@ static void emit(dp_output_t *out, int code, float a, float b, float c) {
 }
 
 static void set_state(dp_t *c, dp_state_t s) {
+  dp_state_t prev = c->state;
   c->state = s;
   c->state_t = 0.0f;
   c->settle_t = 0.0f;
@@ -49,6 +54,12 @@ static void set_state(dp_t *c, dp_state_t s) {
     break;
   case DP_ST_BALANCING:
     c->x_int = 0.0f;
+    // Після підйому зберігаємо оцінку моменту кабелю e_b1/e_b2; при підхопленні з руки обнуляємо
+    if (prev != DP_ST_SWINGUP) {
+      c->e_b1 = 0.0f;
+      c->e_b2 = 0.0f;
+      c->th1_eq = 0.0f;
+    }
     // захоплення з руки — теж записати (баланс + падіння): double_pendulum/swingup_log.py
     if (!c->rec_active && c->sysid_buffer_free) {
       c->rec_active = true;
@@ -60,6 +71,7 @@ static void set_state(dp_t *c, dp_state_t s) {
     c->swing_t = 0.0f;
     c->e_b1 = 0.0f;
     c->e_b2 = 0.0f;
+    c->th1_eq = 0.0f;
     // запис підйому (якщо буфер вільний): план vs факт — double_pendulum/swingup_log.py
     c->rec_active = c->sysid_buffer_free;
     c->rec_k = 0;
@@ -102,15 +114,19 @@ static float move_to(const dp_t *c, float x_goal, float v_max, float a_max) {
 }
 
 // -----------------------------------------------------------------------------
-// Модель (оцінювач): в'язке тертя + зовнішній квадратичний опір повітря
+// Модель (оцінювач): в'язке + сухе тертя та зовнішній квадратичний опір повітря
 // -----------------------------------------------------------------------------
+#define DP_COULOMB_EPS 0.05f
+
 void dp_model_acc(float th1, float th2, float w1, float w2, float a, float *a1, float *a2) {
   float d = th1 - th2;
   float sd = sinf(d), cd = cosf(d);
   float wr = w2 - w1;
-  float r1 = DP_G1 * sinf(th1) + DP_GA1 * a * cosf(th1) - DP_C12 * sd * w2 * w2 - DP_D1 * w1 +
-             DP_D2 * wr - DP_Q1 * w1 * fabsf(w1);
-  float r2 = DP_G2 * sinf(th2) + DP_GA2 * a * cosf(th2) + DP_C12 * sd * w1 * w1 - DP_D2 * wr -
+  float f1 = -DP_D1 * w1 - DP_C1 * tanhf(w1 / DP_COULOMB_EPS);
+  float f2 = -DP_D2 * wr - DP_C2 * tanhf(wr / DP_COULOMB_EPS);
+  float r1 = DP_G1 * sinf(th1) + DP_GA1 * a * cosf(th1) - DP_C12 * sd * w2 * w2 + f1 - f2 -
+             DP_Q1 * w1 * fabsf(w1);
+  float r2 = DP_G2 * sinf(th2) + DP_GA2 * a * cosf(th2) + DP_C12 * sd * w1 * w1 + f2 -
              DP_Q2 * w2 * fabsf(w2);
   float m12 = DP_C12 * cd;
   float det = DP_J1 * DP_J2 - m12 * m12;
@@ -214,6 +230,11 @@ static float down_accel(const dp_t *c) {
 // a = −K·ω1·cosθ1 завжди зменшує |ω1|.
 static bool twist_guard_accel(const dp_t *c, float *a) {
   if (fabsf(c->th1) < TWIST_GUARD_RAD || c->th1 * c->w1 <= 0.0f)
+    return false;
+  // Ігноруємо шум ω1 біля нуля та спокійне висіння на зайвому оберті (±540°):
+  // інакше при θ1 ≈ ±540° захист кожну секунду жене візок до ±0.95 м/с у край рейки.
+  const float w_min = (c->twist_fault && fabsf(c->phi1) < HANG_OK_RAD) ? 2.5f : 0.8f;
+  if (fabsf(c->w1) < w_min)
     return false;
   *a = clampf(-TWIST_GUARD_K * c->w1 * cosf(c->th1), -TWIST_GUARD_ACCEL, TWIST_GUARD_ACCEL);
   return true;
@@ -381,6 +402,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
   c->stop_left = in->stop_left;
   c->stop_right = in->stop_right;
   c->sysid_buffer_free = in->sysid_buffer_free;
+  bool sw_up = false;
   {
     float v_eff = (fabsf(c->v) * STEPS_PER_METER < (float)MIN_STEP_FREQ) ? 0.0f : c->v;
     float alpha_act = (DP_TAU_ACT > 1e-4f) ? (1.0f - expf(-dt / DP_TAU_ACT)) : 1.0f;
@@ -414,10 +436,27 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     c->e_w1 = pw1 + (EST_BETA / dt) * r1;
     c->e_th2 = p2 + EST_ALPHA * r2;
     c->e_w2 = pw2 + (EST_BETA / dt) * r2;
-    const float gamma = (c->state == DP_ST_SWINGUP) ? EST_GAMMA_SWINGUP : EST_GAMMA;
+    sw_up = (c->state == DP_ST_SWINGUP) && (c->swing_t > EST_UP_FRACTION * DP_SWING_T) &&
+            (fabsf(c->e_th1) < EST_UP_TH1_MAX);
+    const float gamma =
+        (c->state == DP_ST_SWINGUP) ? (sw_up ? EST_GAMMA_SWINGUP_UP : EST_GAMMA_SWINGUP) : EST_GAMMA;
     c->e_b1 = clampf(c->e_b1 + (gamma / (dt * dt)) * r1, -EST_BIAS_MAX, EST_BIAS_MAX);
     c->e_b2 = clampf(c->e_b2 + (gamma / (dt * dt)) * r2, -EST_BIAS_MAX, EST_BIAS_MAX);
     refresh_angles(c);
+  }
+
+  // Компенсація моменту кабелю / зсуву нуля на ланці 1: θ1_eq = −τ1_hat / G1
+  if (sw_up) {
+    float tau1_hat = DP_J1 * c->e_b1 + DP_C12 * cosf(c->e_th1 - c->e_th2) * c->e_b2;
+    float w_bl = clampf((EST_UP_TH1_MAX - fabsf(c->e_th1)) / EST_UP_BLEND_RAD, 0.0f, 1.0f);
+    float tgt = clampf(-TH1_EQ_SW_GAIN * tau1_hat / DP_G1, -TH1_EQ_MAX_RAD, TH1_EQ_MAX_RAD) * w_bl;
+    c->th1_eq += clampf(tgt - c->th1_eq, -TH1_EQ_SW_SLEW * dt, TH1_EQ_SW_SLEW * dt);
+  } else if (c->state == DP_ST_BALANCING) {
+    float tau1_hat = DP_J1 * c->e_b1 + DP_C12 * cosf(c->e_th1 - c->e_th2) * c->e_b2;
+    float tgt = clampf(-TH1_EQ_BAL_GAIN * tau1_hat / DP_G1, -TH1_EQ_MAX_RAD, TH1_EQ_MAX_RAD);
+    c->th1_eq += clampf(tgt - c->th1_eq, -TH1_EQ_BAL_SLEW * dt, TH1_EQ_BAL_SLEW * dt);
+  } else {
+    c->th1_eq = 0.0f;
   }
 
   // ---- 2. Кінцевики ----
@@ -526,15 +565,19 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     c->catch_armed = true;
   // Подвійний маятник чутливий до нуля енкодерів: 1–2° між ланками LQR сприймає
   // як "зламаний" маятник і розганяє візок. Тому ловимо лише після корекції нулів.
-  bool catch_ok = c->catch_armed && c->homed && c->zero_valid && abs1 < CATCH_TH1 && fabsf(c->th2) < CATCH_TH2 &&
-                  fabsf(wrap_pi(c->e_th2 - c->e_th1)) < CATCH_REL && fabsf(c->w1) < CATCH_W1 &&
-                  fabsf(c->w2) < CATCH_W2 && fabsf(c->x) < X_DOWN_LIMIT_M;
+  float eq_c = (c->state == DP_ST_SWINGUP) ? c->th1_eq : 0.0f;
+  bool catch_ok = c->catch_armed && c->homed && c->zero_valid &&
+                  fabsf(c->th1 - eq_c) < CATCH_TH1 && fabsf(c->th2) < CATCH_TH2 &&
+                  fabsf(wrap_pi(c->e_th2 - (c->e_th1 - eq_c))) < CATCH_REL &&
+                  fabsf(c->w1) < CATCH_W1 && fabsf(c->w2) < CATCH_W2;
   // Наприкінці підйому візок рухається за планом; "візок майже стоїть" — лише
   // для захоплення з руки (гасіння/очікування/зупинка).
   bool catch_state =
       ((c->state == DP_ST_ZEROING || c->state == DP_ST_WAITING || c->state == DP_ST_STOPPING) &&
-       fabsf(c->v) < CATCH_V) ||
-      (c->state == DP_ST_SWINGUP && c->swing_t > SWINGUP_CATCH_FRACTION * DP_SWING_T);
+       fabsf(c->v) < CATCH_V && fabsf(c->x) < X_DOWN_LIMIT_M) ||
+      (c->state == DP_ST_SWINGUP && c->swing_t > SWINGUP_CATCH_FRACTION * DP_SWING_T &&
+       fabsf(c->x) < X_SWINGUP_CATCH_M &&
+       (c->swing_t > 0.95f * DP_SWING_T || fabsf(c->v) < SWINGUP_CATCH_V));
   if (catch_ok && catch_state) {
     emit(out, DP_EV_CATCH, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, c->x);
     set_state(c, DP_ST_BALANCING);
@@ -639,9 +682,16 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     const dp_swing_point_t *p0 = &s_dp_swing[i], *p1 = &s_dp_swing[i + 1];
     const float sg = c->swing_dir; // дзеркало: при старті з −180° усе з мінусом
 #define LERP(fld) (p0->fld + f * (p1->fld - p0->fld))
+    float th1_r = LERP(th1);
+    float eq_ref = 0.0f;
+    if (sw_up && fabsf(DP_SWING_CABLE_TAU) > 0.0f) {
+      float w_bl = clampf((EST_UP_TH1_MAX - fabsf(c->e_th1)) / EST_UP_BLEND_RAD, 0.0f, 1.0f);
+      float h_r = 0.5f * (1.0f + cosf(th1_r));
+      eq_ref = (-sg * DP_SWING_CABLE_TAU * h_r * h_r / DP_G1) * w_bl;
+    }
     float e[6];
     e[0] = c->x - sg * LERP(x);
-    e[1] = c->th1 - sg * LERP(th1); // θ1 НЕ загортаємо: траєкторія не виходить за межу
+    e[1] = (c->th1 - (c->th1_eq - eq_ref)) - sg * th1_r; // θ1 НЕ загортаємо: траєкторія не виходить за межу
     e[2] = wrap_pi(c->e_th2 - sg * LERP(th2));
     e[3] = c->v - sg * LERP(v);
     e[4] = c->w1 - sg * LERP(w1);
@@ -678,7 +728,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
 
   case DP_ST_BALANCING: {
     c->x_int = clampf(c->x_int + c->x * dt, -BALANCE_I_CLAMP, BALANCE_I_CLAMP);
-    const float s[DP_NK] = {c->x, c->th1, c->th2, c->v, c->w1, c->w2, c->x_int};
+    const float s[DP_NK] = {c->x, c->th1 - c->th1_eq, c->th2, c->v, c->w1, c->w2, c->x_int};
     a_cmd = 0.0f;
     for (int j = 0; j < DP_NK; j++)
       a_cmd -= c->gains.k[j] * s[j];

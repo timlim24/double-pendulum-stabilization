@@ -17,7 +17,7 @@ mpc_generator.py (подвійний маятник)
 0 / ±1 обертом ланки 2 + накачка енергії на кількох тривалостях і межах
 швидкості), відбирає розв'язки за НАДІЙНІСТЮ в повній SIL-симуляції контуру
 прошивки (оцінювач RK4 + τ_act + квантування + 1 с LQR-балансу після перехоплення)
-на 24 збурених моделях.
+на збурених моделях.
 
 Результат:
   * double_pendulum/swingup_trajectory.npz
@@ -55,11 +55,11 @@ except ImportError:  # pragma: no cover
 try:
     from . import controller_lib as cl
     from .hwconfig import COMMON_DIR, HW
-    from .params import DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
+    from .params import COULOMB_EPS, DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
 except ImportError:
     import controller_lib as cl
     from hwconfig import COMMON_DIR, HW
-    from params import DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
+    from params import COULOMB_EPS, DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
 
 HERE = Path(__file__).resolve().parent
 NPZ_PATH = HERE / "swingup_trajectory.npz"
@@ -73,7 +73,7 @@ X_MAX = 0.25
 V_DRIVE = min(HW["MAX_CART_VELOCITY"], HW["MAX_STEP_FREQ_HZ"] / HW["STEPS_PER_METER"])
 V_MAX = round(min(0.77, 0.81 * V_DRIVE), 2)  # пів-кроку: 0.77 м/с, 1/8: 0.55 м/с
 T_TOTAL = 5.0 if V_MAX > 0.60 else 6.0
-A_MAX = 6.0
+A_MAX = 4.8
 J_MAX = 150.0
 TH1_MAX = 4.9  # 281°: перекрут дроту під час підйому (межа 360°)
 W_REL_MAX = 25.0  # рад/с: прибирає шалений спін ланки 2 і втрати на аеродинаміці
@@ -81,20 +81,46 @@ W_REL_COST = 0.05
 W2_COST = 0.05
 OPT_DT = 0.02
 STORE_DT = 0.002  # точна сітка 500 Гц (нульова похибка LERP)
-COULOMB = False   # сухе тертя мізерне (~1e-4 Н·м), а tanh робить IPOPT жорстким
+COULOMB = True    # сухе тертя c1 ≈ 0.0024 Н·м відчутне на стенді; у tvlqr() лінеаризація без tanh
+# Номінальний момент звисаючого кабелю енкодера 2 на ланці 1 поблизу верху (Н·м),
+# середнє за 8 запусками 06.12 (24 вікна, RMS 0.05–0.15°). У прошивці дзеркалиться знаком swing_dir.
+CABLE_TAU = 0.032
 
 # Дискретизація лінеаризованої моделі для TVLQR (крок 2 мс):
 TVLQR_DISCRETIZATION = "expm"
 
 # Ваги TVLQR [x, θ1, θ2, v, ω1, ω2], R
-TV_Q = np.diag([60.0, 400.0, 400.0, 8.0, 10.0, 10.0])
-TV_R = np.array([[2.0]])
+TV_Q = np.diag([350.0, 400.0, 400.0, 35.0, 10.0, 10.0])
+TV_R = np.array([[4.0]])
+
+
+def _cable_tau(th1, cos=np.cos, c_tau=CABLE_TAU):
+    if c_tau == 0.0:
+        return 0.0
+    h = 0.5 * (1.0 + cos(th1))
+    return c_tau * h * h
+
+
+def _th1_eq_top(p: DPParams, c_tau=CABLE_TAU) -> float:
+    if c_tau == 0.0:
+        return 0.0
+    th1 = -c_tau / p.G1
+    for _ in range(12):
+        h = 0.5 * (1.0 + math.cos(th1))
+        val = p.G1 * math.sin(th1) + c_tau * h * h
+        dval = p.G1 * math.cos(th1) - c_tau * h * math.sin(th1)
+        th1 -= val / dval
+    return th1
 
 
 def _f_casadi(p: DPParams):
     s = ca.SX.sym("s", 7)
     j = ca.SX.sym("j")
-    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], ca.sin, ca.cos, ca.tanh, coulomb=COULOMB, sqrt=ca.sqrt)
+    a1, a2 = dp_acc(
+        p, s[1], s[2], s[4], s[5], s[6],
+        ca.sin, ca.cos, ca.tanh, coulomb=COULOMB, sqrt=ca.sqrt,
+        tau1=_cable_tau(s[1], ca.cos),
+    )
     return ca.Function("f", [s, j], [ca.vertcat(s[3], s[4], s[5], s[6], a1, a2, j)])
 
 
@@ -164,9 +190,10 @@ def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200
     k4 = f_map(sk + dt * k3, jk)
     o.subject_to(X[:, 1:] == sk + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
 
+    th1_end = _th1_eq_top(p)
     o.subject_to(X[:, 0] == ca.DM([0, np.pi, np.pi, 0, 0, 0, 0]))
     if hard:
-        o.subject_to(X[:, N] - ca.DM([0, 0, th2_end, 0, 0, 0, 0]) == 0)
+        o.subject_to(X[:, N] - ca.DM([0, th1_end, th2_end, 0, 0, 0, 0]) == 0)
     o.subject_to(o.bounded(-X_MAX, X[0, :], X_MAX))
     o.subject_to(o.bounded(-vmax, X[3, :], vmax))
     o.subject_to(o.bounded(-A_MAX, X[6, :], A_MAX))
@@ -181,7 +208,7 @@ def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200
         + W2_COST * ca.sumsqr(X[5, :])
     )
     if not hard:
-        term = ca.vertcat(X[0, N], X[1, N], ca.sin(X[2, N]), 1.0 - ca.cos(X[2, N]),
+        term = ca.vertcat(X[0, N], X[1, N] - th1_end, ca.sin(X[2, N]), 1.0 - ca.cos(X[2, N]),
                           X[3, N], X[4, N], X[5, N], X[6, N])
         cost = cost + W * ca.sumsqr(term)
     o.minimize(cost)
@@ -316,12 +343,15 @@ ROBUST_VARIANTS = [
     ("κ ×0.95", {"kappa": 0.95}), ("κ ×1.05", {"kappa": 1.05}),
     ("τ = 8 мс", {"tau_abs": 0.008}),
     ("люфт 0.5 мм", {"backlash_m": 0.0005}), ("люфт 1.0 мм", {"backlash_m": 0.001}),
+    ("нуль θ1 −0.8°", {"th1_off_deg": -0.8}), ("нуль θ1 +0.8°", {"th1_off_deg": 0.8}),
+    ("нуль β −0.5°", {"beta_off_deg": -0.5}), ("нуль β +0.5°", {"beta_off_deg": 0.5}),
+    ("привід ≤6.5", {"a_cap": 6.5}), ("привід ≤6.0", {"a_cap": 6.0}),
 ]
 
 
 def _perturb(p: DPParams, v: dict):
     q = _copy.deepcopy(p)
-    backlash_m = 0.0
+    opts = {"backlash_m": 0.0, "th1_off_rad": 0.0, "beta_off_rad": 0.0, "a_cap": None}
     for k, f in v.items():
         if k == "G":
             q.G1 *= f
@@ -337,10 +367,16 @@ def _perturb(p: DPParams, v: dict):
         elif k == "tau_abs":
             q.tau_act = f
         elif k == "backlash_m":
-            backlash_m = f
+            opts["backlash_m"] = f
+        elif k == "th1_off_deg":
+            opts["th1_off_rad"] = math.radians(f)
+        elif k == "beta_off_deg":
+            opts["beta_off_rad"] = math.radians(f)
+        elif k == "a_cap":
+            opts["a_cap"] = f
         else:
             setattr(q, k, getattr(q, k) * f)
-    return q, backlash_m
+    return q, opts
 
 
 def _wrap_pi(a: float) -> float:
@@ -356,8 +392,10 @@ def _model_acc_scalar(p: DPParams, th1: float, th2: float, w1: float, w2: float,
     sd = math.sin(d)
     cd = math.cos(d)
     wr = w2 - w1
-    r1 = p.G1 * math.sin(th1) + p.ga1 * a * math.cos(th1) - p.c12 * sd * w2 * w2 - p.d1 * w1 + p.d2 * wr - p.q1 * w1 * abs(w1)
-    r2 = p.G2 * math.sin(th2) + p.ga2 * a * math.cos(th2) + p.c12 * sd * w1 * w1 - p.d2 * wr - p.q2 * w2 * abs(w2)
+    f1 = -p.d1 * w1 - p.c1 * math.tanh(w1 / COULOMB_EPS)
+    f2 = -p.d2 * wr - p.c2 * math.tanh(wr / COULOMB_EPS)
+    r1 = p.G1 * math.sin(th1) + p.ga1 * a * math.cos(th1) - p.c12 * sd * w2 * w2 + f1 - f2 - p.q1 * w1 * abs(w1)
+    r2 = p.G2 * math.sin(th2) + p.ga2 * a * math.cos(th2) + p.c12 * sd * w1 * w1 + f2 - p.q2 * w2 * abs(w2)
     m12 = p.c12 * cd
     det = p.J1 * p.J2 - m12 * m12
     return (p.J2 * r1 - m12 * r2) / det, (p.J1 * r2 - m12 * r1) / det
@@ -382,33 +420,64 @@ def _rk4_predict(p: DPParams, th1: float, th2: float, w1: float, w2: float, b1: 
     )
 
 
-def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, backlash_m=0.0):
+def closed_loop_ok(
+    p_true: DPParams,
+    fine,
+    K_fine,
+    dt,
+    p_ctrl: DPParams,
+    K_bal,
+    backlash_m=0.0,
+    th1_off_rad=0.0,
+    beta_off_rad=0.0,
+    a_cap=None,
+    cable_tau=CABLE_TAU,
+):
     """
     Повна перевірка підйому та утримання балансу (1.0 с) у замкненому контурі:
     C-модель стенду (dp_plant_sim.c) + контур 500 Гц, ідентичний dp_controller.c.
     """
-    pl = cl.Plant(p_true)
-    pl.reset(0.0, float(fine[1, 0]) + 0.005, float(fine[2, 0]), 0.0, 0.0, 0, 0)
-    if backlash_m > 0.0:
-        pl.set_backlash(backlash_m)
-
     rpt1 = HW["ENC1_RAD_PER_TICK"]
     rpt2 = HW["ENC2_RAD_PER_TICK"]
     enc1_dir = HW["ENC1_DIR"]
     enc2_dir = HW["ENC2_DIR"]
+    pl = cl.Plant(p_true)
+    off1 = -int(round(enc1_dir * th1_off_rad / rpt1))
+    off2 = -int(round(enc2_dir * (beta_off_rad - th1_off_rad) / rpt2))
+    pl.reset(
+        0.0,
+        float(fine[1, 0]) + 0.005 + th1_off_rad,
+        float(fine[2, 0]) + beta_off_rad,
+        0.0,
+        0.0,
+        off1,
+        off2,
+    )
+    if backlash_m > 0.0:
+        pl.set_backlash(backlash_m)
     spm = HW["STEPS_PER_METER"]
     min_freq = HW["MIN_STEP_FREQ"]
     v_step_max = HW["MAX_STEP_FREQ_HZ"] / spm
     v_max_hw = HW["MAX_CART_VELOCITY"]
     est_a, est_b, est_g = HW["EST_ALPHA"], HW["EST_BETA"], HW["EST_GAMMA"]
     est_g_sw = HW["EST_GAMMA_SWINGUP"]
+    est_g_sw_up = HW["EST_GAMMA_SWINGUP_UP"]
+    up_frac = HW["EST_UP_FRACTION"]
+    up_th1 = HW["EST_UP_TH1_MAX"]
+    up_blend = HW["EST_UP_BLEND_RAD"]
+    eq_max = HW["TH1_EQ_MAX_RAD"]
+    eq_sw_gain = HW["TH1_EQ_SW_GAIN"]
+    eq_sw_slew = HW["TH1_EQ_SW_SLEW"]
+    eq_bal_gain = HW["TH1_EQ_BAL_GAIN"]
+    eq_bal_slew = HW["TH1_EQ_BAL_SLEW"]
     est_bmax = HW["EST_BIAS_MAX"]
     sw_amax = HW["SWINGUP_MAX_ACCEL"]
     bal_amax = HW["MAX_CART_ACCEL"]
     bal_vmax = HW["BALANCE_MAX_VELOCITY"]
     x_abort = HW["X_SWINGUP_ABORT_M"]
     x_soft = HW["X_SOFT_LIMIT_M"]
-    x_down = HW["X_DOWN_LIMIT_M"]
+    x_sw_catch = HW["X_SWINGUP_CATCH_M"]
+    v_sw_catch = HW["SWINGUP_CATCH_V"]
     catch_frac = HW["SWINGUP_CATCH_FRACTION"]
     c_th1, c_th2, c_rel = HW["CATCH_TH1"], HW["CATCH_TH2"], HW["CATCH_REL"]
     c_w1, c_w2 = HW["CATCH_W1"], HW["CATCH_W2"]
@@ -424,8 +493,8 @@ def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, 
 
     eth1 = float(fine[1, 0])
     eth2 = float(fine[2, 0])
-    ew1 = ew2 = eb1 = eb2 = 0.0
-    v_cmd = v_act_est = 0.0
+    ew1 = ew2 = eb1 = eb2 = th1_eq = 0.0
+    v_cmd = v_act_est = v_plant = 0.0
     swing_t = 0.0
     balancing = False
     bal_steps = 0
@@ -450,15 +519,30 @@ def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, 
         ew1 = pw1 + (est_b / dt) * r1
         eth2 = p2 + est_a * r2
         ew2 = pw2 + (est_b / dt) * r2
-        gam = est_g if balancing else est_g_sw
+        sw_up = (not balancing) and (swing_t > up_frac * T_sw) and (abs(eth1) < up_th1)
+        gam = est_g if balancing else (est_g_sw_up if sw_up else est_g_sw)
         eb1 = _clamp(eb1 + (gam / (dt * dt)) * r1, -est_bmax, est_bmax)
         eb2 = _clamp(eb2 + (gam / (dt * dt)) * r2, -est_bmax, est_bmax)
         th2_w = _wrap_pi(eth2)
 
+        if sw_up:
+            tau1_hat = p_ctrl.J1 * eb1 + p_ctrl.c12 * math.cos(eth1 - eth2) * eb2
+            w_bl = _clamp((up_th1 - abs(eth1)) / up_blend, 0.0, 1.0)
+            tgt = _clamp(-eq_sw_gain * tau1_hat / p_ctrl.G1, -eq_max, eq_max) * w_bl
+            th1_eq += _clamp(tgt - th1_eq, -eq_sw_slew * dt, eq_sw_slew * dt)
+        elif balancing:
+            tau1_hat = p_ctrl.J1 * eb1 + p_ctrl.c12 * math.cos(eth1 - eth2) * eb2
+            tgt = _clamp(-eq_bal_gain * tau1_hat / p_ctrl.G1, -eq_max, eq_max)
+            th1_eq += _clamp(tgt - th1_eq, -eq_bal_slew * dt, eq_bal_slew * dt)
+        else:
+            th1_eq = 0.0
+
         if not balancing and swing_t > catch_frac * T_sw:
-            if (abs(eth1) < c_th1 and abs(th2_w) < c_th2
-                    and abs(_wrap_pi(eth2 - eth1)) < c_rel
-                    and abs(ew1) < c_w1 and abs(ew2) < c_w2 and abs(x_meas) < x_down):
+            if (abs(eth1 - th1_eq) < c_th1 and abs(th2_w) < c_th2
+                    and abs(_wrap_pi(eth2 - (eth1 - th1_eq))) < c_rel
+                    and abs(ew1) < c_w1 and abs(ew2) < c_w2
+                    and abs(x_meas) < x_sw_catch
+                    and (swing_t > 0.95 * T_sw or abs(v_cmd) < v_sw_catch)):
                 balancing = True
                 x_int = 0.0
 
@@ -474,8 +558,13 @@ def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, 
             ff = 1.0 if int(sf) >= n - 1 else (sf - jf)
             a_ff = float(fine[6, jf] + ff * (fine[6, jf + 1] - fine[6, jf]))
 
+            th1_r = float(rp[1])
+            eq_ref = 0.0
+            if sw_up and cable_tau != 0.0:
+                w_bl = _clamp((up_th1 - abs(eth1)) / up_blend, 0.0, 1.0)
+                eq_ref = (-_cable_tau(th1_r, math.cos, cable_tau) / p_ctrl.G1) * w_bl
             e0 = x_meas - float(rp[0])
-            e1 = eth1 - float(rp[1])
+            e1 = (eth1 - (th1_eq - eq_ref)) - th1_r
             e2 = _wrap_pi(eth2 - float(rp[2]))
             e3 = v_cmd - float(rp[3])
             e4 = ew1 - float(rp[4])
@@ -496,7 +585,7 @@ def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, 
         else:
             x_int = _clamp(x_int + x_meas * dt, -i_clamp, i_clamp)
             a_cmd = -(
-                float(K_bal[0]) * x_meas + float(K_bal[1]) * eth1 + float(K_bal[2]) * th2_w
+                float(K_bal[0]) * x_meas + float(K_bal[1]) * (eth1 - th1_eq) + float(K_bal[2]) * th2_w
                 + float(K_bal[3]) * v_cmd + float(K_bal[4]) * ew1 + float(K_bal[5]) * ew2
                 + float(K_bal[6]) * x_int
             )
@@ -517,18 +606,22 @@ def closed_loop_ok(p_true: DPParams, fine, K_fine, dt, p_ctrl: DPParams, K_bal, 
         v_target = _clamp(v_target, -v_lo, v_hi)
         v_target = _clamp(v_target, -min(v_max_hw, v_step_max), min(v_max_hw, v_step_max))
         v_cmd = v_cmd + _clamp(v_target - v_cmd, -a_lim * dt, a_lim * dt)
-        pl.step(v_cmd, 0, dt)
+        if a_cap is not None:
+            v_plant = v_plant + _clamp(v_cmd - v_plant, -a_cap * dt, a_cap * dt)
+            pl.step(v_plant, 0, dt)
+        else:
+            pl.step(v_cmd, 0, dt)
     return False
 
 
-def robustness(p: DPParams, fine, dt, K_fine=None, return_failed=False):
+def robustness(p: DPParams, fine, dt, K_fine=None, return_failed=False, cable_tau=CABLE_TAU):
     if K_fine is None:
         K_fine = tvlqr(p, fine, dt)
     K_bal = balance_gains(p, dt)
     passed, failed = 0, []
     for name, spec in ROBUST_VARIANTS:
-        q, backlash = _perturb(p, spec)
-        if closed_loop_ok(q, fine, K_fine, dt, p, K_bal, backlash_m=backlash):
+        q, opts = _perturb(p, spec)
+        if closed_loop_ok(q, fine, K_fine, dt, p, K_bal, cable_tau=cable_tau, **opts):
             passed += 1
         else:
             failed.append(name)
@@ -539,18 +632,21 @@ def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, r
     best = None
     if NPZ_PATH.exists() and not replace:
         try:
-            fine0 = np.load(NPZ_PATH)["fine"]
+            d0 = np.load(NPZ_PATH)
+            fine0 = d0["fine"]
+            ct0 = float(d0["cable_tau"]) if "cable_tau" in d0 else 0.0
             wr0 = float(np.abs(fine0[5] - fine0[4]).max())
             vm0 = float(np.abs(fine0[3]).max())
-            if wr0 > wrel_max + 0.5 or vm0 > V_MAX + 0.02:
+            am0 = float(np.abs(fine0[6]).max())
+            if wr0 > wrel_max + 0.5 or vm0 > V_MAX + 0.02 or am0 > A_MAX + 0.05:
                 if verbose:
-                    print(f"  поточну траєкторію ігноровано (max|ω_rel|={wr0:.1f}>{wrel_max:.0f} "
-                          f"або max|v|={vm0:.2f}>{V_MAX:.2f})", flush=True)
+                    print(f"  поточну траєкторію ігноровано (max|ω_rel|={wr0:.1f}>{wrel_max:.0f}, "
+                          f"max|v|={vm0:.2f}>{V_MAX:.2f} або max|a|={am0:.2f}>{A_MAX:.2f})", flush=True)
             else:
-                score0, _ = robustness(p, fine0, ctrl_dt, return_failed=True)
+                score0, _ = robustness(p, fine0, ctrl_dt, return_failed=True, cable_tau=ct0)
                 if verbose:
                     print(f"  поточна траєкторія: надійність {score0}/{len(ROBUST_VARIANTS)}", flush=True)
-                best = ((score0, -round(wr0, 1), -round(vm0, 2), 0.0), fine0, None)
+                best = ((score0, -round(wr0, 1), -round(am0, 1), -round(vm0, 2), 0.0), fine0, None)
         except Exception:  # noqa: BLE001
             best = None
 
@@ -558,12 +654,13 @@ def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, r
         fine = resample_fine(p, r["dt"], r["S"], r["U"], ctrl_dt)
         score, failed = robustness(p, fine, ctrl_dt, return_failed=True)
         wr_max = float(np.abs(fine[5] - fine[4]).max())
+        a_max = float(np.abs(fine[6]).max())
         v_max = float(np.abs(fine[3]).max())
-        key = (score, -round(wr_max, 1), -round(v_max, 2), -r["cost"])
+        key = (score, -round(wr_max, 1), -round(a_max, 1), -round(v_max, 2), -r["cost"])
         if verbose:
             f_txt = f" [впали: {', '.join(failed)}]" if failed else ""
             print(f"  {r['label']:<28s}: надійність {score:2d}/{len(ROBUST_VARIANTS)}, "
-                  f"max|ω_rel|={wr_max:4.1f}, max|v|={v_max:.2f}{f_txt}", flush=True)
+                  f"max|ω_rel|={wr_max:4.1f}, max|a|={a_max:.2f}, max|v|={v_max:.2f}{f_txt}", flush=True)
         if best is None or key > best[0]:
             best = (key, fine, r)
 
@@ -579,7 +676,7 @@ def resample_fine(p: DPParams, opt_dt, S, U, fine_dt):
     h = opt_dt / sub
 
     def f(s, j):
-        a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], coulomb=COULOMB)
+        a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], coulomb=COULOMB, tau1=_cable_tau(s[1], math.cos))
         return np.array([s[3], s[4], s[5], s[6], a1, a2, j])
 
     out = np.zeros((7, len(U) * sub + 1))
@@ -600,7 +697,8 @@ def tvlqr(p: DPParams, ref, dt):
     """Дискретний TVLQR уздовж траєкторії (точна лінеаризація CasADi). K[k] — 6 коеф."""
     s = ca.SX.sym("s", 6)
     a = ca.SX.sym("a")
-    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], a, ca.sin, ca.cos, ca.tanh, coulomb=COULOMB, sqrt=ca.sqrt)
+    # Без tanh у лінеаризації: поблизу ω1=0 похідна c1/ε ≈ 0.05 Н·м·с фальшиво "обіцяє" велике в'язке демпфування
+    a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], a, ca.sin, ca.cos, ca.tanh, coulomb=False, sqrt=ca.sqrt)
     fc = ca.vertcat(s[3], s[4], s[5], a, a1, a2)
     jac = ca.Function("lin_ab", [s, a], [ca.jacobian(fc, s), ca.jacobian(fc, a)])
     _, P = terminal_cost_6state(p, dt)
@@ -638,7 +736,8 @@ def export_header(t, ref, K, path=HEADER_PATH):
         fh.write(f"#define DP_SWING_X_MAX {X_MAX:.3f}f\n")
         fh.write(f"#define DP_SWING_V_MAX {v_max_ref:.3f}f\n")
         fh.write(f"#define DP_SWING_A_MAX {A_MAX:.3f}f\n")
-        fh.write(f"#define DP_SWING_TH1_MAX {TH1_MAX:.3f}f\n\n")
+        fh.write(f"#define DP_SWING_TH1_MAX {TH1_MAX:.3f}f\n")
+        fh.write(f"#define DP_SWING_CABLE_TAU {CABLE_TAU:.5f}f\n\n")
         fh.write("typedef struct {\n  float x, th1, th2, v, w1, w2, a;\n  float k[6];\n} dp_swing_point_t;\n\n")
         fh.write("static const dp_swing_point_t s_dp_swing[DP_SWING_N] = {\n")
         for i in range(n):
@@ -659,7 +758,7 @@ def _print_summary(t, ref, K, score=None, failed=None):
     flash_kb = len(t) * 13 * 4 / 1024.0
     if score is not None:
         f_txt = f" (впали: {', '.join(failed)})" if failed else " (усі пройдено!)"
-        print(f"Надійність (SIL, 24 збурені моделі): {score}/{len(ROBUST_VARIANTS)}{f_txt}")
+        print(f"Надійність (SIL, {len(ROBUST_VARIANTS)} збурених моделей): {score}/{len(ROBUST_VARIANTS)}{f_txt}")
     print(f"T={t[-1]:.2f} с ({len(t)} вузлів @ {1.0/STORE_DT:.0f} Гц, ~{flash_kb:.1f} КБ флешу)")
     print(f"max|x|={np.abs(ref[0]).max():.3f} м  max|v|={vmax_ref:.3f} м/с "
           f"(запас {V_DRIVE - vmax_ref:.2f} м/с, пік {khz:.1f} кГц)  max|a|={np.abs(ref[6]).max():.2f} м/с²")
@@ -671,12 +770,41 @@ def _print_summary(t, ref, K, score=None, failed=None):
     print(f"max|K| = {np.abs(K).max(axis=0).round(1)}")
 
 
+def warm_start(p: DPParams, verbose=True, wrel_max=W_REL_MAX):
+    """Швидке (~0.5–2 с) уточнення збереженої траєкторії під оновлені параметри моделі."""
+    if ca is None:
+        raise RuntimeError("casadi не встановлено: pip install casadi")
+    fine0 = np.load(NPZ_PATH)["fine"]
+    ctrl_dt = HW["CTRL_DT"]
+    stride = max(1, int(round(OPT_DT / ctrl_dt)))
+    if (fine0.shape[1] - 1) % stride != 0:
+        raise RuntimeError(f"довжина fine={fine0.shape[1]} не кратна кроку OPT_DT={OPT_DT}")
+    X0 = fine0[:, ::stride]
+    N = X0.shape[1] - 1
+    dt = ((fine0.shape[1] - 1) * ctrl_dt) / N
+    U0 = np.clip(np.diff(X0[6]) / dt, -J_MAX, J_MAX)[None]
+    th2_end = 2.0 * np.pi * round(float(X0[2, -1]) / (2.0 * np.pi))
+    t0 = time.time()
+    o, X, U, cost = _build(p, N, dt, True, 0.0, X0, U0, V_MAX, wrel_max, th2_end, max_iter=400)
+    sol = o.solve()
+    S = np.array(sol.value(X))
+    Uv = np.atleast_1d(sol.value(U))
+    if verbose:
+        print(f"  warm-start T={N * dt:.2f} с: cost={float(sol.value(cost)):.2f}, "
+              f"max|ω_rel|={np.abs(S[5] - S[4]).max():.1f}, max|a|={np.abs(S[6]).max():.2f}, "
+              f"max|v|={np.abs(S[3]).max():.2f}  [{time.time() - t0:.2f} с]", flush=True)
+    return resample_fine(p, dt, S, Uv, ctrl_dt)
+
+
 def generate(p: DPParams = None, verbose=True, tvlqr_only=False, T=None, seeds=None,
-             workers=None, wrel_max=W_REL_MAX, replace=False):
+             workers=None, wrel_max=W_REL_MAX, replace=False, warm=False):
     p = p or load_params()
     ctrl_dt = HW["CTRL_DT"]
     if tvlqr_only:
         fine = np.load(NPZ_PATH)["fine"]
+        return _finish(p, fine, ctrl_dt, verbose)
+    if warm:
+        fine = warm_start(p, verbose=verbose, wrel_max=wrel_max)
         return _finish(p, fine, ctrl_dt, verbose)
     seeds = seeds or tuple(range(1, 13))
     if verbose:
@@ -687,7 +815,7 @@ def generate(p: DPParams = None, verbose=True, tvlqr_only=False, T=None, seeds=N
         print("=" * 74)
     found = optimize(p, T, seeds, workers, verbose, wrel_max=wrel_max)
     if verbose:
-        print("Відбір за надійністю (повна SIL-симуляція на 24 збурених моделях) ...")
+        print(f"Відбір за надійністю (повна SIL-симуляція на {len(ROBUST_VARIANTS)} збурених моделях) ...")
     fine = pick_robust(p, found, ctrl_dt, verbose, wrel_max=wrel_max, replace=replace)
     return _finish(p, fine, ctrl_dt, verbose)
 
@@ -699,7 +827,7 @@ def _finish(p, fine, ctrl_dt, verbose):
     t = idx * ctrl_dt
     ref = fine[:, idx]
     K = K_fine[idx]
-    np.savez_compressed(NPZ_PATH, t=t, ref=ref, K=K, fine=fine)
+    np.savez_compressed(NPZ_PATH, t=t, ref=ref, K=K, fine=fine, cable_tau=np.float64(CABLE_TAU))
     export_header(t, ref, K)
     if verbose:
         sc, failed = robustness(p, fine, ctrl_dt, K_fine=K_fine, return_failed=True)
@@ -711,6 +839,7 @@ def _finish(p, fine, ctrl_dt, verbose):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tvlqr-only", action="store_true", help="лише перерахувати TVLQR для збереженої траєкторії")
+    ap.add_argument("--warm-start", action="store_true", help="швидкий (~1 с) перерахунок збереженої траєкторії під нову модель")
     ap.add_argument("--T", type=float, default=None, help=f"фіксована тривалість підйому, с (типово авто-мікс)")
     ap.add_argument("--seeds", type=int, default=12, help="кількість кандидатів при явному --T")
     ap.add_argument("--wrel-max", type=float, default=W_REL_MAX, help=f"макс. |ω2−ω1|, рад/с (типово {W_REL_MAX})")
@@ -722,10 +851,11 @@ if __name__ == "__main__":
         pc = load_params()
         tr = np.load(NPZ_PATH)
         fine = tr["fine"]
+        ct = float(tr["cable_tau"]) if "cable_tau" in tr else 0.0
         K_fine = tvlqr(pc, fine, HW["CTRL_DT"])
-        sc, failed = robustness(pc, fine, HW["CTRL_DT"], K_fine=K_fine, return_failed=True)
+        sc, failed = robustness(pc, fine, HW["CTRL_DT"], K_fine=K_fine, return_failed=True, cable_tau=ct)
         _print_summary(tr["t"], tr["ref"], tr["K"], sc, failed)
         sys.exit(0)
     generate(tvlqr_only=a.tvlqr_only, T=a.T, seeds=tuple(range(1, a.seeds + 1)),
-             workers=a.workers, wrel_max=a.wrel_max, replace=a.replace)
+             workers=a.workers, wrel_max=a.wrel_max, replace=a.replace, warm=a.warm_start)
     sys.exit(0)

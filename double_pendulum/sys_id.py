@@ -208,7 +208,9 @@ def load_extra_trial(path, max_t=4.5):
     if not is_bal:
         n = min(len(d["v"]), int(round(max_t / dt)))
         side = int(d["side"]) if "side" in d.files else 1
+        cpr1 = 2 * np.pi / RPT1
         t1 = d["ticks1"][:n].astype(float)
+        t1 = t1 - np.round(t1[0] / cpr1) * cpr1
         t2 = d["ticks2"][:n].astype(float)
         th1 = side * np.pi + t1 * RPT1
         beta = (t2 - np.round(t2[0] / cpr2) * cpr2) * RPT2
@@ -276,7 +278,7 @@ def fit(trials, keys, prior, names, verbose=True):
             hi.append(lv + np.log(30.0))
         else:
             umax = LIN_MAX[n]
-            init_v = 5e-5 if (n == "q2" and val < 1e-6) else val
+            init_v = 5e-5 if (n in ("q1", "q2") and val < 1e-6) else val
             x0.append(float(np.clip(init_v, 0.0, umax)))
             lo.append(0.0)
             hi.append(umax)
@@ -525,7 +527,13 @@ def main():
         "rms_deg": {str(k): [round(s[0], 3), round(s[1], 3)] for k, s in scores.items()},
         "validation_rms_deg": [round(val[0], 3), round(val[1], 3)] if val else None,
         "rel_std": {n: (float(s) if np.isfinite(s) else None) for n, s in zip(names, rel_std)},
-        "note": "Квадратичний опір повітря q2 замінив застарілу оцінку d2_candidate_from_swingup_logs=0.001827.",
+        "note": (
+            "Квадратичний опір повітря/кабелю q1, q2 підібрано разом із тертям (інерція фіксована)."
+            if (args.fit_q1 and args.fix_inertia)
+            else "Квадратичний опір повітря q1/q2 замінив застарілу оцінку d2_candidate_from_swingup_logs=0.001827."
+            if args.fit_q1
+            else "Квадратичний опір повітря q2 замінив застарілу оцінку d2_candidate_from_swingup_logs=0.001827."
+        ),
     }
     save_params(p)
     write_c_header(p)

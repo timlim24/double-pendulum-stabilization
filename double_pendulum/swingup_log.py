@@ -189,9 +189,12 @@ def analyze(path, no_plot=False):
     dt, side = float(d["dt"]), int(d["side"])
     _report_stalls(d["ticks2"], dt)
     x, v = d["x"], d["v"]
-    # кути (від верху): θ1 = ±π + тіки; β без цілих обертів (ланка 2 крутиться вільно)
-    th1 = side * np.pi + d["ticks1"] * RPT1
-    t2 = d["ticks2"] - np.round(d["ticks2"][0] / (2 * np.pi / RPT2)) * (2 * np.pi / RPT2)
+    # кути (від верху): θ1 = ±π + тіки без цілих початкових обертів (після [F]); β без цілих обертів
+    cpr1 = 2 * np.pi / RPT1
+    t1 = d["ticks1"] - np.round(d["ticks1"][0] / cpr1) * cpr1
+    th1 = side * np.pi + t1 * RPT1
+    cpr2 = 2 * np.pi / RPT2
+    t2 = d["ticks2"] - np.round(d["ticks2"][0] / cpr2) * cpr2
     th2 = th1 + t2 * RPT2
     t = np.arange(len(x)) * dt
 

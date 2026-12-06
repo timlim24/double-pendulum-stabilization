@@ -122,6 +122,17 @@
 #define EST_GAMMA_SWINGUP 0.0f // під час підйому нулі вже свіжі — не намотувати зміщення
 #define EST_BIAS_MAX 20.0f     // рад/с^2
 
+// Адаптивна компенсація паразитного моменту на ланці 1 (кабель енкодера 2 / зсув нуля)
+#define EST_GAMMA_SWINGUP_UP 0.0006f // оцінка τ1 на фінальному підході підйому до верху (без дзвону)
+#define EST_UP_FRACTION 0.64f        // частка DP_SWING_T, після якої вмикається оцінка
+#define EST_UP_TH1_MAX 1.05f         // рад (~60°): межа |θ1| для ввімкнення оцінки
+#define EST_UP_BLEND_RAD 0.45f       // рад (~26°): плавне наростання θ1_eq (60° → 34°)
+#define TH1_EQ_MAX_RAD 0.0785f       // рад (~4.5°): межа зсуву рівноваги θ1_eq = −τ1_hat/G1
+#define TH1_EQ_SW_GAIN 0.90f         // частка компенсації на підході підйому
+#define TH1_EQ_SW_SLEW 0.30f         // рад/с (~17°/с): прибирає високочастотні сплески θ1_eq
+#define TH1_EQ_BAL_GAIN 0.85f        // частка компенсації в балансі (решту добирає інтеграл x_int)
+#define TH1_EQ_BAL_SLEW 0.30f        // рад/с (~17°/с): відсікає різкі поштовхи рукою, пропускає кабель
+
 // Як оцінювач прогнозує рух ланок на один такт (2 мс):
 //   EST_PREDICT_RK4 1 — 4-стадійний Рунге–Кутта (O(dt^5) на нелінійному
 //       Коріолісі та квадратичному опорі повітря, 4 виклики моделі);
@@ -145,8 +156,8 @@
 #define RECENTER_ACCEL 0.80f
 #define STOP_DECEL 5.0f
 
-#define X_SOFT_LIMIT_M 0.34f    // баланс: швидкість обмежується гальмівним шляхом
-#define X_SWINGUP_ABORT_M 0.35f // підйом: скасування
+#define X_SOFT_LIMIT_M 0.365f   // баланс: швидкість обмежується гальмівним шляхом
+#define X_SWINGUP_ABORT_M 0.370f // підйом: скасування
 #define X_DOWN_LIMIT_M 0.20f    // гасіння внизу, SysID, зона захоплення
 #define HOMING_MAX_TRAVEL_M 0.95f
 
@@ -173,7 +184,7 @@
 // разом — до 6°+, лише одна — 4–6°, ланки в протифазі — лише ~2°.
 #define CATCH_TH1 0.10f   // 5.7° (кут ланки 1 від вертикалі)
 #define CATCH_TH2 0.10f   // 5.7° (кут ланки 2 від вертикалі)
-#define CATCH_REL 0.06f   // 3.4° — |θ2 − θ1| (протифаза ловиться найгірше)
+#define CATCH_REL 0.08f   // 4.6° — |θ2 − θ1| (протифаза ловиться найгірше)
 #define CATCH_W1 1.0f     // рад/с
 #define CATCH_W2 1.5f     // рад/с
 // Візок має майже стояти: з початковою швидкістю 0.3–0.4 м/с при межі 0.65 м/с
@@ -182,10 +193,10 @@
 #define FALL_TH1 0.50f    // 29° — упав
 #define FALL_TH2 0.70f    // 40° — упав
 #define CATCH_REARM_RAD 1.0f
-#define BALANCE_MAX_VELOCITY 0.80f
+#define BALANCE_MAX_VELOCITY 0.90f
 // Інтеграл X поглинає залишкову похибку нулів (~0.1–0.3°): для подвійного треба
 // більше, ніж для одинарного (0.3).
-#define BALANCE_I_CLAMP 1.0f
+#define BALANCE_I_CLAMP 2.0f
 
 // =============================================================================
 // 9. ГАСІННЯ КОЛИВАНЬ ВНИЗУ: a = −K·p,  p = γ1·cosθ1·ω1 + γ2·cosθ2·ω2
@@ -222,7 +233,9 @@
 #define SWINGUP_MAX_ACCEL 7.5f
 #define SWINGUP_MAX_TH1_ERR 0.8f
 #define SWINGUP_MAX_TH2_ERR 1.2f
-#define SWINGUP_CATCH_FRACTION 0.95f
+#define SWINGUP_CATCH_FRACTION 0.72f // траєкторія вже у вертикальній зоні (~3.6 с з 5.0 с)
+#define SWINGUP_CATCH_V 0.45f        // м/с: обмеження |v| для раннього переходу (< 0.95·T)
+#define X_SWINGUP_CATCH_M 0.31f      // м: допуск |x| при переході з підйому в баланс (з руки лишається X_DOWN_LIMIT_M)
 // Підйом скасовується, якщо |θ1| > 315° (план обмежений 281°: mpc_generator.TH1_MAX)
 #define SWINGUP_TWIST_ABORT_RAD 5.50f
 
