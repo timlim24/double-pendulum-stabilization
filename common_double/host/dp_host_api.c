@@ -44,9 +44,9 @@ void dpa_output(void *h, float *o4) {
   o4[3] = a->out.set_x_value;
 }
 
-#define DPA_NTEL 20
+#define DPA_NTEL 21
 // [state, t, x, v, a, th1, th2, phi1, phi2, w1, w2, homed, swing_t, sysid_trial,
-//  enc1_zero, enc2_zero, twist_guard, twist_fault, swing_dir, th1_ref]
+//  enc1_zero, enc2_zero, twist_guard, twist_fault, swing_dir, th1_ref, mode]
 void dpa_telemetry(void *h, float *o) {
   const dp_t *c = &((api_t *)h)->c;
   o[0] = (float)c->state;
@@ -69,6 +69,12 @@ void dpa_telemetry(void *h, float *o) {
   o[17] = c->twist_fault ? 1.0f : 0.0f;
   o[18] = c->swing_dir;
   o[19] = c->th1_ref;
+  dp_mode_t active = (c->state == DP_ST_SWINGUP)
+                         ? c->swing_mode
+                         : ((c->state == DP_ST_BALANCING)
+                                ? c->bal_mode
+                                : (c->pending_swingup ? c->pending_mode : DP_MODE_DOWN_DOWN));
+  o[20] = (float)active;
 }
 
 int dpa_n_events(void *h) { return ((api_t *)h)->out.n_events; }
@@ -107,6 +113,10 @@ void dpa_set_gains(void *h, const float *g) {
 }
 
 const char *dpa_state_name(int s) { return dp_state_name((dp_state_t)s); }
+
+const char *dpa_mode_name(int m) { return dp_mode_name((dp_mode_t)m); }
+
+const char *dpa_mode_tag(int m) { return dp_mode_tag((dp_mode_t)m); }
 
 void dpa_sysid_profile(int trial, float t, float *x, float *v) { dp_sysid_profile(trial, t, x, v); }
 

@@ -6,10 +6,14 @@ main.py (подвійний маятник)
 і модель стенду з параметрами з common_double/dp_params.json.
 
 Клавіші:
-  S        — підйом (у стані "ОЧІКУЄ 's'")
+  1 / S    — ↑↑ обидва вверх (у стані "ОЧІКУЄ '1-4'" або перемикання з балансу)
+  2        — ↑↓ 1-й вверх, 2-й вниз
+  3        — ↓↑ 1-й вниз, 2-й вверх
+  4 / 0    — ↓↓ обидва вниз (активне гасіння)
   X/Space  — стоп            H — хомінг        C — поточне місце = центр
   I        — SysID           F — ланка 1 висить з іншого боку (облік перекруту)
-  L / P    — підняти маятник рукою через лівий / правий бік
+  L / P    — підняти маятник рукою через лівий / правий бік (↑↑)
+  U / J    — підняти рукою в ↑↓ / ↓↑
   ← / →    — поштовх ланки 1     ↑ — розкрутити ланку 1 (перевірка захисту)
   B        — "ввімкнути" стенд з ланкою на −180° (облік хибний на оберт)
   M        — розбіжність моделі (G ±5%)   R — перезапуск   F11 — екран   Esc — вихід
@@ -31,10 +35,16 @@ except ImportError:
     from simulation_manager import SimulationManager
     from ui import Button, Oscilloscope, ProgressBar, TwistGauge
 
-try:
-    SWING_T = float(np.load(__import__("pathlib").Path(__file__).with_name("swingup_trajectory.npz"))["t"][-1])
-except Exception:  # pragma: no cover
-    SWING_T = 7.0
+from pathlib import Path
+
+SWING_T_MAP = {}
+for _m, _fn in ((cl.MODE_UP_UP, "swingup_trajectory.npz"),
+                (cl.MODE_UP_DOWN, "swingup_ud.npz"),
+                (cl.MODE_DOWN_UP, "swingup_du.npz")):
+    try:
+        SWING_T_MAP[_m] = float(np.load(Path(__file__).with_name(_fn))["t"][-1])
+    except Exception:  # pragma: no cover
+        SWING_T_MAP[_m] = 5.0
 
 STATE_COLORS = {
     cl.ST_BALANCING: (70, 220, 130),
@@ -84,7 +94,7 @@ class DoublePendulumApp:
         self.font_small = pygame.font.SysFont(fam, max(11, int(12 * s)))
         self.font_mono = pygame.font.SysFont("DejaVu Sans Mono,Consolas", max(12, int(14 * s)))
 
-        panel_y = self.height - int(165 * s)
+        panel_y = self.height - int(195 * s)
         top = int(165 * s)
         avail = panel_y - 10 - top
         self.origin_x = self.width // 2
@@ -96,28 +106,33 @@ class DoublePendulumApp:
         self.gauge.rect = pygame.Rect(30, int(118 * s), int(420 * s), 16)
         self.panel_y = panel_y
 
-        bw, bh = int(150 * s), int(32 * s)
+        bw, bh = int(166 * s), int(30 * s)
 
         def btn(col, row, text, color, cb):
             c2 = tuple(min(255, v + 30) for v in color)
-            return Button(30 + col * (bw + 10), panel_y + 18 + row * (bh + 8), bw, bh, text, color, c2, cb)
+            return Button(30 + col * (bw + 10), panel_y + 12 + row * (bh + 8), bw, bh, text, color, c2, cb)
 
         sim = self.sim
         self.buttons = [
-            btn(0, 0, "▶ Підйом [S]", (45, 120, 210), lambda: sim.command(cl.CMD_SWINGUP)),
-            btn(1, 0, "■ Стоп [X]", (150, 50, 50), lambda: sim.command(cl.CMD_ABORT)),
-            btn(2, 0, "⌂ Хомінг [H]", (85, 95, 115), lambda: sim.command(cl.CMD_HOME)),
-            btn(3, 0, "≈ SysID [I]", (35, 125, 125), lambda: sim.command(cl.CMD_SYSID)),
-            btn(4, 0, "↻ Скинути [R]", (85, 95, 115), sim.reset),
-            btn(0, 1, "↖ Рукою зліва [L]", (60, 120, 80), lambda: sim.hand_lift(True)),
-            btn(1, 1, "↗ Рукою справа [P]", (120, 100, 50), lambda: sim.hand_lift(False)),
-            btn(2, 1, "⟲ Розкрутити [↑]", (130, 70, 70), lambda: sim.kick(9.0, 9.0)),
-            btn(3, 1, "± Сторона [F]", (90, 80, 140), lambda: sim.command(cl.CMD_FLIP_SIDE)),
-            btn(4, 1, "◎ Центр [C]", (35, 125, 95), lambda: sim.command(cl.CMD_SET_CENTER)),
-            btn(0, 2, "← поштовх", (90, 80, 140), lambda: sim.kick(0.5)),
-            btn(1, 2, "поштовх →", (90, 80, 140), lambda: sim.kick(-0.5)),
-            btn(2, 2, "Модель [M]", (110, 100, 60), self.toggle_model),
-            btn(3, 2, "Старт з −180° [B]", (110, 70, 110), sim.toggle_boot_side),
+            btn(0, 0, "↑↑ Обидва вверх [1]", (45, 120, 210), lambda: sim.command(cl.CMD_SWINGUP)),
+            btn(1, 0, "↑↓ 1-вверх 2-вниз [2]", (75, 110, 210), lambda: sim.command(cl.CMD_SWING_UD)),
+            btn(2, 0, "↓↑ 1-вниз 2-вверх [3]", (125, 85, 200), lambda: sim.command(cl.CMD_SWING_DU)),
+            btn(3, 0, "↓↓ Обидва вниз [4]", (60, 125, 165), lambda: sim.command(cl.CMD_MODE_DD)),
+            btn(4, 0, "■ Стоп [X]", (150, 50, 50), lambda: sim.command(cl.CMD_ABORT)),
+            btn(0, 1, "⌂ Хомінг [H]", (85, 95, 115), lambda: sim.command(cl.CMD_HOME)),
+            btn(1, 1, "◎ Центр [C]", (35, 125, 95), lambda: sim.command(cl.CMD_SET_CENTER)),
+            btn(2, 1, "± Сторона [F]", (90, 80, 140), lambda: sim.command(cl.CMD_FLIP_SIDE)),
+            btn(3, 1, "≈ SysID [I]", (35, 125, 125), lambda: sim.command(cl.CMD_SYSID)),
+            btn(4, 1, "↻ Скинути [R]", (85, 95, 115), sim.reset),
+            btn(0, 2, "↖ Рукою ↑↑ [L]", (60, 120, 80), lambda: sim.hand_lift(True)),
+            btn(1, 2, "↗ Рукою справа [P]", (120, 100, 50), lambda: sim.hand_lift(False)),
+            btn(2, 2, "✋ Рукою ↑↓ [U]", (65, 115, 130), lambda: sim.hand_lift(True, cl.MODE_UP_DOWN)),
+            btn(3, 2, "✋ Рукою ↓↑ [J]", (115, 90, 140), lambda: sim.hand_lift(True, cl.MODE_DOWN_UP)),
+            btn(4, 2, "⟲ Розкрутити [↑]", (130, 70, 70), lambda: sim.kick(9.0, 9.0)),
+            btn(0, 3, "← поштовх", (90, 80, 140), lambda: sim.kick(0.5)),
+            btn(1, 3, "поштовх →", (90, 80, 140), lambda: sim.kick(-0.5)),
+            btn(2, 3, "Модель [M]", (110, 100, 60), self.toggle_model),
+            btn(3, 3, "Старт з −180° [B]", (110, 70, 110), sim.toggle_boot_side),
         ]
 
     def toggle_model(self):
@@ -140,7 +155,10 @@ class DoublePendulumApp:
     # ------------------------------------------------------------------
     def run(self):
         keymap = {
-            pygame.K_s: cl.CMD_SWINGUP, pygame.K_x: cl.CMD_ABORT, pygame.K_SPACE: cl.CMD_ABORT,
+            pygame.K_1: cl.CMD_SWINGUP, pygame.K_s: cl.CMD_SWINGUP,
+            pygame.K_2: cl.CMD_SWING_UD, pygame.K_3: cl.CMD_SWING_DU,
+            pygame.K_4: cl.CMD_MODE_DD, pygame.K_0: cl.CMD_MODE_DD,
+            pygame.K_x: cl.CMD_ABORT, pygame.K_SPACE: cl.CMD_ABORT,
             pygame.K_h: cl.CMD_HOME, pygame.K_c: cl.CMD_SET_CENTER, pygame.K_i: cl.CMD_SYSID,
             pygame.K_f: cl.CMD_FLIP_SIDE,
         }
@@ -167,6 +185,10 @@ class DoublePendulumApp:
                         self.sim.hand_lift(True)
                     elif ev.key == pygame.K_p:
                         self.sim.hand_lift(False)
+                    elif ev.key == pygame.K_u:
+                        self.sim.hand_lift(True, cl.MODE_UP_DOWN)
+                    elif ev.key == pygame.K_j:
+                        self.sim.hand_lift(True, cl.MODE_DOWN_UP)
                     elif ev.key == pygame.K_UP:
                         self.sim.kick(9.0, 9.0)
                     elif ev.key == pygame.K_LEFT:
@@ -194,7 +216,10 @@ class DoublePendulumApp:
         scr.fill((16, 20, 28))
         scr.blit(self.font_title.render("ЦИФРОВИЙ ДВІЙНИК СТЕНДУ — ПОДВІЙНИЙ МАЯТНИК", True, (240, 245, 255)), (30, 20))
         col = STATE_COLORS.get(tel["state"], (200, 200, 200))
-        scr.blit(self.font.render(f"Стан: {self.sim.state_name}", True, col), (30, 50))
+        st_lbl = self.sim.state_name
+        if tel["state"] in (cl.ST_SWINGUP, cl.ST_BALANCING):
+            st_lbl += f"  {cl.mode_tag(tel['mode'])} ({cl.mode_name(tel['mode'])})"
+        scr.blit(self.font.render(f"Стан: {st_lbl}", True, col), (30, 50))
         p = self.sim.params
         model_txt = (f"Модель: J1={p.J1 * 1e3:.2f}, J2={p.J2 * 1e3:.2f} г·м², G1={p.G1:.3f}, G2={p.G2:.3f} Н·м, "
                      f"κ={p.kappa:.3f}, τ={p.tau_act * 1000:.1f} мс")
@@ -203,7 +228,9 @@ class DoublePendulumApp:
         scr.blit(self.font_small.render(model_txt, True, (150, 165, 190)), (30, 74))
         if tel["state"] == cl.ST_SWINGUP:
             self.progress.rect.topleft = (30, int(142 * self.scale))
-            self.progress.draw(scr, min(1.0, tel["swing_t"] / SWING_T), self.font_small, "Підйом")
+            sw_dur = SWING_T_MAP.get(tel["mode"], 5.0)
+            self.progress.draw(scr, min(1.0, tel["swing_t"] / sw_dur), self.font_small,
+                               f"Підйом {cl.mode_tag(tel['mode'])}")
 
         self.gauge.draw(scr, self.font_small, math.degrees(plant["th1"]), math.degrees(HW["TWIST_GUARD_RAD"]),
                         math.degrees(HW["TWIST_LIMIT_RAD"]), tel["twist_guard"], tel["twist_fault"])

@@ -49,6 +49,17 @@ G = 9.81
 COULOMB_EPS = 0.05
 DRAG_EPS_SQ = 1e-4  # згладжування |ω| ≈ sqrt(ω² + ε²) для CasADi/IPOPT
 
+MODE_SIGNS = {
+    "up-up": (1.0, 1.0),
+    "up-down": (1.0, -1.0),
+    "down-up": (-1.0, 1.0),
+    "down-down": (-1.0, -1.0),
+}
+LQR_Q_UD = [150.0, 220.0, 60.0, 25.0, 6.0, 2.0, 80.0]
+LQR_R_UD = 4.0
+LQR_Q_DU = [180.0, 140.0, 250.0, 28.0, 5.0, 6.0, 80.0]
+LQR_R_DU = 4.0
+
 
 def default_geometry() -> dict:
     """
@@ -179,25 +190,30 @@ def _friction(p):
     return np.array([[-(p.d1 + p.d2), p.d2], [p.d2, -p.d2]])
 
 
-def linear(p: DPParams, top: bool = True):
-    s = 1.0 if top else -1.0  # унизу sin → −δ, cos → −1
-    Mi = np.linalg.inv(_mass(p))
+def linear_mode(p: DPParams, s1: float, s2: float, with_integral: bool = False):
+    """Лінійна модель біля довільної рівноваги (s1 = cos θ1_eq, s2 = cos θ2_eq ∈ {+1, −1})."""
+    m_eq = np.array([[p.J1, s1 * s2 * p.c12], [s1 * s2 * p.c12, p.J2]])
+    mi = np.linalg.inv(m_eq)
     A = np.zeros((6, 6))
     A[0, 3] = A[1, 4] = A[2, 5] = 1.0
-    A[4:, 1:3] = s * Mi @ np.diag([p.G1, p.G2])
-    A[4:, 4:] = Mi @ _friction(p)
+    A[4:, 1:3] = mi @ np.diag([s1 * p.G1, s2 * p.G2])
+    A[4:, 4:] = mi @ _friction(p)
     B = np.zeros((6, 1))
     B[3, 0] = 1.0
-    B[4:, 0] = s * Mi @ np.array([p.ga1, p.ga2])
-    return A, B
-
-
-def linear_top(p: DPParams, with_integral: bool):
-    A, B = linear(p, top=True)
+    B[4:, 0] = mi @ np.array([s1 * p.ga1, s2 * p.ga2])
     if with_integral:
         A = np.block([[A, np.zeros((6, 1))], [np.array([[1, 0, 0, 0, 0, 0, 0]])]])
         B = np.vstack([B, [[0]]])
     return A, B
+
+
+def linear(p: DPParams, top: bool = True):
+    s = 1.0 if top else -1.0  # унизу sin → −δ, cos → −1
+    return linear_mode(p, s, s, with_integral=False)
+
+
+def linear_top(p: DPParams, with_integral: bool):
+    return linear_mode(p, 1.0, 1.0, with_integral=with_integral)
 
 
 def dlqr(A, B, Q, R, dt):
@@ -208,18 +224,41 @@ def dlqr(A, B, Q, R, dt):
     return K.ravel(), P, Ad, Bd
 
 
-def balance_gains(p: DPParams, dt: float = None):
-    """K для a = −K·[x, θ1, θ2, v, ω1, ω2, ∫x] (дискретний LQR на частоті контуру)."""
+def _mode_weights(p: DPParams, mode: str):
+    if mode == "up-up":
+        return p.lqr_q, p.lqr_r
+    if mode == "up-down":
+        return LQR_Q_UD, LQR_R_UD
+    if mode == "down-up":
+        return LQR_Q_DU, LQR_R_DU
+    raise ValueError(f"невідомий режим LQR: {mode}")
+
+
+def balance_gains_mode(p: DPParams, mode: str = "up-up", dt: float = None):
+    """K для a = −K·[x, δθ1, δθ2, v, ω1, ω2, ∫x] для заданої рівноваги."""
     dt = dt or HW["CTRL_DT"]
-    A, B = linear_top(p, with_integral=True)
-    K, *_ = dlqr(A, B, np.diag(p.lqr_q), np.array([[p.lqr_r]]), dt)
+    s1, s2 = MODE_SIGNS[mode]
+    q, r = _mode_weights(p, mode)
+    A, B = linear_mode(p, s1, s2, with_integral=True)
+    K, *_ = dlqr(A, B, np.diag(q), np.array([[r]]), dt)
     return K
 
 
-def terminal_cost_6state(p: DPParams, dt: float):
-    A, B = linear_top(p, with_integral=False)
-    K, P, *_ = dlqr(A, B, np.diag(p.lqr_q[:6]), np.array([[p.lqr_r]]), dt)
+def terminal_cost_6state_mode(p: DPParams, dt: float, mode: str = "up-up"):
+    s1, s2 = MODE_SIGNS[mode]
+    q, r = _mode_weights(p, mode)
+    A, B = linear_mode(p, s1, s2, with_integral=False)
+    K, P, *_ = dlqr(A, B, np.diag(q[:6]), np.array([[r]]), dt)
     return K, P
+
+
+def balance_gains(p: DPParams, dt: float = None):
+    """K для a = −K·[x, θ1, θ2, v, ω1, ω2, ∫x] (дискретний LQR на частоті контуру)."""
+    return balance_gains_mode(p, "up-up", dt)
+
+
+def terminal_cost_6state(p: DPParams, dt: float):
+    return terminal_cost_6state_mode(p, dt, "up-up")
 
 
 def mode_freqs(p: DPParams):
@@ -298,6 +337,8 @@ def down_rate_gains(p: DPParams):
 
 def write_c_header(p: DPParams, path: Path = PARAMS_H) -> None:
     K = balance_gains(p)
+    K_ud = balance_gains_mode(p, "up-down")
+    K_du = balance_gains_mode(p, "down-up")
     kd = down_damp_gain(p)
     w_slow, w_fast = mode_freqs(p)
     zs = down_damping(p, kd)
@@ -333,6 +374,10 @@ def write_c_header(p: DPParams, path: Path = PARAMS_H) -> None:
         "// LQR балансу: a = -K·[x, θ1, θ2, v, ω1, ω2, ∫x]",
         f"// Q = diag{tuple(p.lqr_q)}, R = {p.lqr_r}",
         "#define DP_LQR_K {" + ", ".join(f(k) for k in K) + "}",
+        f"// Режим ↑↓ (1-й вверх, 2-й вниз): Q = diag{tuple(LQR_Q_UD)}, R = {LQR_R_UD}",
+        "#define DP_LQR_K_UD {" + ", ".join(f(k) for k in K_ud) + "}",
+        f"// Режим ↓↑ (1-й вниз, 2-й вверх): Q = diag{tuple(LQR_Q_DU)}, R = {LQR_R_DU}",
+        "#define DP_LQR_K_DU {" + ", ".join(f(k) for k in K_du) + "}",
         "",
         f"// Гасіння внизу: a = -DOWN_K_DAMP·(γ1 cosθ1 ω1 + γ2 cosθ2 ω2); ζ мод = "
         f"{zs[0]:.2f}, {zs[1]:.2f}",

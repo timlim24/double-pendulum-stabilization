@@ -30,7 +30,10 @@ except ImportError:
     from params import load_params
 
 KEYS = {
-    "s": cl.CMD_SWINGUP, "x": cl.CMD_ABORT, " ": cl.CMD_ABORT, "h": cl.CMD_HOME,
+    "1": cl.CMD_SWINGUP, "s": cl.CMD_SWINGUP,
+    "2": cl.CMD_SWING_UD, "3": cl.CMD_SWING_DU,
+    "4": cl.CMD_MODE_DD, "0": cl.CMD_MODE_DD,
+    "x": cl.CMD_ABORT, " ": cl.CMD_ABORT, "h": cl.CMD_HOME,
     "c": cl.CMD_SET_CENTER, "i": cl.CMD_SYSID, "f": cl.CMD_FLIP_SIDE,
 }
 
@@ -39,8 +42,11 @@ def telemetry_line(tel, pl):
     """Той самий формат, що друкує io_task у прошивці."""
     r2d = 180.0 / math.pi
     tw = "МЕЖА!" if tel["twist_fault"] else ("ЗАХИСТ" if tel["twist_guard"] else "OK")
+    st_txt = cl.state_name(tel["state"])
+    if tel["state"] in (cl.ST_SWINGUP, cl.ST_BALANCING):
+        st_txt = f"{st_txt} {cl.mode_tag(tel['mode'])}"
     return (
-        f"[{cl.state_name(tel['state'])}] X:{tel['x']:+6.3f}m | V:{tel['v']:+5.2f}m/s | "
+        f"[{st_txt}] X:{tel['x']:+6.3f}m | V:{tel['v']:+5.2f}m/s | "
         f"L:{0 if pl['stop_l'] else 1} R:{0 if pl['stop_r'] else 1} | "
         f"θ1:{tel['th1'] * r2d:+7.1f}° θ2:{tel['th2'] * r2d:+6.1f}° "
         f"(низ {tel['phi1'] * r2d:+6.1f}° {tel['phi2'] * r2d:+6.1f}°) | "

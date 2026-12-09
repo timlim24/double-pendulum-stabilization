@@ -119,3 +119,4 @@ def load_enum(type_name: str, header: str = str(COMMON_DIR / "dp_controller.h"))
 
 EVENTS = load_enum("dp_event_code_t")
 STATES = load_enum("dp_state_t")
+MODES = load_enum("dp_mode_t")

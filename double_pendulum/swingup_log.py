@@ -47,9 +47,14 @@ PLOT_PATH = ROOT / "swingup_dp_log.png"
 TRIAL = 10
 SEG = 0.3  # с: відрізок перезапуску моделі
 RPT1, RPT2 = HW["ENC1_RAD_PER_TICK"], HW["ENC2_RAD_PER_TICK"]
+MODE_FILES = {
+    "up-up": (b"1", HERE / "swingup_trajectory.npz"),
+    "up-down": (b"2", HERE / "swingup_ud.npz"),
+    "down-up": (b"3", HERE / "swingup_du.npz"),
+}
 
 
-def record(port, baud, timeout=120.0, balance=False):
+def record(port, baud, timeout=120.0, balance=False, mode="up-up"):
     import serial
 
     ser = serial.Serial(port, baud, timeout=0.2)
@@ -59,19 +64,20 @@ def record(port, baud, timeout=120.0, balance=False):
     started = in_dump = False
     dt = 0.004
     t0 = last = time.time()
+    cmd_bytes = MODE_FILES[mode][0]
     if balance:
         started = True  # 's' не надсилаємо: маятник піднімають рукою
         timeout = 600.0
         print("Підніміть маятник рукою: запис почнеться з захоплення вгорі ...")
     else:
-        print("Чекаю стан 'ОЧІКУЄ' і запускаю підйом ...")
+        print(f"Чекаю стан 'ОЧІКУЄ' і запускаю підйом ({mode}) ...")
     while time.time() - t0 < timeout:
         line = ser.readline().decode("utf-8", errors="ignore").strip()
         if not line:
             continue
-        # 's' — лише коли стенд справді чекає (не під час хомінгу/гасіння)
+        # команда запуску — лише коли стенд справді чекає (не під час хомінгу/гасіння)
         if not started and line.startswith("[ОЧІКУЄ") and time.time() - last > 2.0:
-            ser.write(b"s")
+            ser.write(cmd_bytes)
             last = time.time()
         if line.startswith("EVT:"):
             code = int(line[4:].split(" ", 1)[0] or 0)
@@ -112,7 +118,7 @@ def record(port, baud, timeout=120.0, balance=False):
     DATA_DIR.mkdir(exist_ok=True)
     path = DATA_DIR / f"dp_swing_{datetime.now():%Y%m%d_%H%M%S}.npz"
     np.savez_compressed(path, dt=dt, x=arr[:, 0], v=arr[:, 1], ticks1=arr[:, 2], ticks2=arr[:, 3],
-                        side=side, events=np.array(events), balance=balance)
+                        side=side, mode=mode, events=np.array(events), balance=balance)
     print(f"✓ {path}")
     return path
 
@@ -198,7 +204,8 @@ def analyze(path, no_plot=False):
     th2 = th1 + t2 * RPT2
     t = np.arange(len(x)) * dt
 
-    tr = np.load(HERE / "swingup_trajectory.npz")
+    mode = str(d["mode"]) if "mode" in d.files else "up-up"
+    tr = np.load(MODE_FILES.get(mode, MODE_FILES["up-up"])[1])
     tp, ref = tr["t"], tr["ref"] * side
 
     p = load_params()
@@ -289,9 +296,11 @@ def main():
     ap.add_argument("--file", help="розібрати збережений запис")
     ap.add_argument("--balance", action="store_true",
                     help="записати баланс після захоплення з руки (без підйому)")
+    ap.add_argument("--mode", default="up-up", choices=tuple(MODE_FILES),
+                    help="режим стабілізації: up-up (↑↑), up-down (↑↓), down-up (↓↑)")
     ap.add_argument("--no-plot", action="store_true", help="не генерувати/не перезаписувати swingup_dp_log.png")
     a = ap.parse_args()
-    analyze(a.file if a.file else record(a.port, a.baud, balance=a.balance), no_plot=a.no_plot)
+    analyze(a.file if a.file else record(a.port, a.baud, balance=a.balance, mode=a.mode), no_plot=a.no_plot)
 
 
 if __name__ == "__main__":

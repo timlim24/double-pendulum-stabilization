@@ -36,14 +36,25 @@ typedef enum {
   DP_ST_COUNT
 } dp_state_t;
 
+typedef enum {
+  DP_MODE_UP_UP = 0,     // [1] / [s]: ↑↑ обидва вверх (θ1=0°, θ2=0°)
+  DP_MODE_UP_DOWN = 1,   // [2]: ↑↓ 1-й вверх, 2-й вниз (θ1=0°, θ2=180°)
+  DP_MODE_DOWN_UP = 2,   // [3]: ↓↑ 1-й вниз, 2-й вверх (θ1=±180°, θ2=0°)
+  DP_MODE_DOWN_DOWN = 3, // [4] / [0]: ↓↓ обидва вниз (активне гасіння + центр)
+  DP_MODE_COUNT
+} dp_mode_t;
+
 // Команди (бітова маска в dp_input_t.cmd)
 enum {
-  DP_CMD_SWINGUP = 1u << 0,    // 's'
+  DP_CMD_SWINGUP = 1u << 0,    // 's' / '1' — підйом ↑↑
   DP_CMD_SET_CENTER = 1u << 1, // 'c'
   DP_CMD_HOME = 1u << 2,       // 'h'
   DP_CMD_SYSID = 1u << 3,      // 'i'
   DP_CMD_ABORT = 1u << 4,      // 'x'
   DP_CMD_FLIP_SIDE = 1u << 5,  // 'f' — облік перекруту: ланка висить з іншого боку (±180°)
+  DP_CMD_SWING_UD = 1u << 6,   // '2' — підйом ↑↓ (1-й вверх, 2-й вниз)
+  DP_CMD_SWING_DU = 1u << 7,   // '3' — підйом ↓↑ (1-й вниз, 2-й вверх)
+  DP_CMD_MODE_DD = 1u << 8,    // '4' / '0' — ↓↓ обидва вниз (активне гасіння)
 };
 
 typedef enum {
@@ -75,6 +86,7 @@ typedef enum {
   DP_EV_TWIST_OK,          // a = θ1° — перекрут знову в нормі
   DP_EV_SIDE_SET,          // a = новий θ1°
   DP_EV_SWINGLOG_DONE,     // a = к-сть зразків — запис підйому готовий до вивантаження
+  DP_EV_MODE_SET,          // a = dp_mode_t, b = 0 (внизу) / 1 (перехід) / 2 (вже активний)
   DP_EV_COUNT
 } dp_event_code_t;
 
@@ -134,7 +146,10 @@ typedef struct {
   bool homed;
   bool stop_left, stop_right;
   float swing_t;
-  float swing_dir; // ±1: напрямок підйому (дзеркало траєкторії)
+  float swing_dir;        // ±1: напрямок підйому (дзеркало траєкторії)
+  dp_mode_t bal_mode;     // поточний або останній режим балансу (↑↑ / ↑↓ / ↓↑)
+  dp_mode_t swing_mode;   // режим активного підйому
+  dp_mode_t pending_mode; // режим, поставлений у чергу на підйом після заспокоєння
   int sysid_trial;
   bool twist_guard;  // зараз діє захист від перекруту
   bool twist_fault;  // |θ1| > межі (було або є) — підйом заблоковано, доки не розкрутять
@@ -157,6 +172,8 @@ typedef struct {
   bool prev_left, prev_right;
   bool catch_armed;
   bool unwind_reported;
+  float hand_hold_t;
+  int hand_hold_mode;
   float rest_t;
   int32_t rest_min1, rest_max1, rest_min2, rest_max2;
   // запис підйому (через буфер SysID, тріал DP_SWINGLOG_TRIAL)
@@ -173,6 +190,8 @@ void dp_init(dp_t *c, int32_t enc1_at_boot, int32_t enc2_at_boot);
 void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out);
 
 const char *dp_state_name(dp_state_t s);
+const char *dp_mode_name(dp_mode_t m);
+const char *dp_mode_tag(dp_mode_t m);
 int dp_event_format(const dp_event_t *ev, char *buf, int n);
 
 float dp_sysid_duration(int trial);

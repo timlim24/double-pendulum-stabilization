@@ -16,9 +16,9 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from .hwconfig import COMMON_DIR, EVENTS, HW, STATES
+    from .hwconfig import COMMON_DIR, EVENTS, HW, MODES, STATES
 except ImportError:
-    from hwconfig import COMMON_DIR, EVENTS, HW, STATES
+    from hwconfig import COMMON_DIR, EVENTS, HW, MODES, STATES
 
 BUILD_DIR = Path(__file__).resolve().parent / "_build"
 LIB_PATH = BUILD_DIR / "libdoublepend.so"
@@ -32,6 +32,8 @@ HEADERS = [
     COMMON_DIR / "dp_config.h",
     COMMON_DIR / "dp_params.h",
     COMMON_DIR / "dp_swingup_trajectory.h",
+    COMMON_DIR / "dp_swingup_ud.h",
+    COMMON_DIR / "dp_swingup_du.h",
 ]
 
 CMD_SWINGUP = 1 << 0
@@ -40,15 +42,19 @@ CMD_HOME = 1 << 2
 CMD_SYSID = 1 << 3
 CMD_ABORT = 1 << 4
 CMD_FLIP_SIDE = 1 << 5
+CMD_SWING_UD = 1 << 6
+CMD_SWING_DU = 1 << 7
+CMD_MODE_DD = 1 << 8
 
-# Стани/події з dp_controller.h, без префікса DP_ (ST_BALANCING, EV_CATCH, ...)
+# Стани/події/режими з dp_controller.h, без префікса DP_ (ST_BALANCING, EV_CATCH, MODE_UP_UP, ...)
 globals().update({k[3:]: v for k, v in STATES.items() if k != "DP_ST_COUNT"})
 globals().update({k[3:]: v for k, v in EVENTS.items() if k != "DP_EV_COUNT"})
+globals().update({k[3:]: v for k, v in MODES.items() if k != "DP_MODE_COUNT"})
 
-NTEL = 20
+NTEL = 21
 TEL_KEYS = ["state", "t", "x", "v", "a", "th1", "th2", "phi1", "phi2", "w1", "w2", "homed",
             "swing_t", "sysid_trial", "enc1_zero", "enc2_zero", "twist_guard", "twist_fault",
-            "swing_dir", "th1_ref"]
+            "swing_dir", "th1_ref", "mode"]
 
 
 def build(force: bool = False) -> Path:
@@ -81,6 +87,8 @@ def _load():
         "dpa_get_gains": (None, [vp, fp]),
         "dpa_set_gains": (None, [vp, fp]),
         "dpa_state_name": (C.c_char_p, [C.c_int]),
+        "dpa_mode_name": (C.c_char_p, [C.c_int]),
+        "dpa_mode_tag": (C.c_char_p, [C.c_int]),
         "dpa_sysid_profile": (None, [C.c_int, C.c_float, fp, fp]),
         "dpa_sysid_duration": (C.c_float, [C.c_int]),
         "dpa_model_acc": (None, [C.c_float] * 5 + [fp]),
@@ -112,6 +120,14 @@ DEBOUNCE_SAMPLES = int(HW["STOPPER_DEBOUNCE_SAMPLES"])
 
 def state_name(s: int) -> str:
     return LIB.dpa_state_name(int(s)).decode("utf-8")
+
+
+def mode_name(m: int) -> str:
+    return LIB.dpa_mode_name(int(m)).decode("utf-8")
+
+
+def mode_tag(m: int) -> str:
+    return LIB.dpa_mode_tag(int(m)).decode("utf-8")
 
 
 def _fbuf(n):
@@ -153,7 +169,7 @@ class Controller:
     def telemetry(self) -> dict:
         LIB.dpa_telemetry(self.h, self._tel)
         d = dict(zip(TEL_KEYS, list(self._tel)))
-        for k in ("state", "sysid_trial", "enc1_zero", "enc2_zero"):
+        for k in ("state", "sysid_trial", "enc1_zero", "enc2_zero", "mode"):
             d[k] = int(d[k])
         for k in ("homed", "twist_guard", "twist_fault"):
             d[k] = bool(d[k])

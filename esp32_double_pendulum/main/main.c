@@ -7,7 +7,9 @@
 //  * io_task (ядро 0): команди з UART, події, телеметрія 10 Гц, вивантаження SysID.
 //
 // Команди з консолі (double_pendulum/cli_control.py або idf.py monitor):
-//   s — підйом, x / пробіл — стоп, h — хомінг, c — поточне місце = центр,
+//   1 / s — ↑↑ обидва вверх, 2 — ↑↓ 1-й вверх 2-й вниз,
+//   3 — ↓↑ 1-й вниз 2-й вверх, 4 / 0 — ↓↓ обидва вниз (гасіння),
+//   x / пробіл — стоп, h — хомінг, c — поточне місце = центр,
 //   i — SysID, f — ланка 1 висить з іншого боку (облік перекруту ±180°)
 // =============================================================================
 #include "dp_config.h"
@@ -34,6 +36,7 @@ static volatile uint32_t s_events_dropped = 0;
 
 typedef struct {
   dp_state_t state;
+  dp_mode_t mode;
   float x, v, th1, th2, phi1, phi2, w1, w2;
   int32_t enc1, enc2, zero1, zero2;
   bool homed, stop_l, stop_r, guard, fault;
@@ -136,6 +139,11 @@ static void control_task(void *arg) {
       loop_max = loop_us;
     taskENTER_CRITICAL(&s_tel_mux);
     s_tel.state = ctrl.state;
+    s_tel.mode = (ctrl.state == DP_ST_SWINGUP)
+                     ? ctrl.swing_mode
+                     : ((ctrl.state == DP_ST_BALANCING)
+                            ? ctrl.bal_mode
+                            : (ctrl.pending_swingup ? ctrl.pending_mode : DP_MODE_DOWN_DOWN));
     s_tel.x = ctrl.x;
     s_tel.v = ctrl.v;
     s_tel.th1 = ctrl.th1;
@@ -168,9 +176,20 @@ static void handle_input(void) {
   while (read(STDIN_FILENO, &c, 1) > 0) {
     uint32_t bit = 0;
     switch (c) {
+    case '1':
     case 's':
     case 'S':
       bit = DP_CMD_SWINGUP;
+      break;
+    case '2':
+      bit = DP_CMD_SWING_UD;
+      break;
+    case '3':
+      bit = DP_CMD_SWING_DU;
+      break;
+    case '4':
+    case '0':
+      bit = DP_CMD_MODE_DD;
       break;
     case 'x':
     case 'X':
@@ -250,10 +269,15 @@ static void io_task(void *arg) {
 
     const float r2d = 180.0f / (float)M_PI;
     const char *tw = t.fault ? "МЕЖА!" : (t.guard ? "ЗАХИСТ" : "OK");
+    char st_buf[36];
+    if (t.state == DP_ST_SWINGUP || t.state == DP_ST_BALANCING)
+      snprintf(st_buf, sizeof(st_buf), "%s %s", dp_state_name(t.state), dp_mode_tag(t.mode));
+    else
+      snprintf(st_buf, sizeof(st_buf), "%s", dp_state_name(t.state));
     printf("[%s] X:%+6.3fm | V:%+5.2fm/s | L:%d R:%d | θ1:%+7.1f° θ2:%+6.1f° "
            "(низ %+6.1f° %+6.1f°) | w1:%+5.2f w2:%+5.2f | перекрут:%s | "
            "Тіки:%ld/%ld Нуль:%ld/%ld | %s%s | цикл:%luмкс пер:%luмкс проп:%lu\r\n",
-           dp_state_name(t.state), t.x, t.v, t.stop_l ? 0 : 1, t.stop_r ? 0 : 1, t.th1 * r2d,
+           st_buf, t.x, t.v, t.stop_l ? 0 : 1, t.stop_r ? 0 : 1, t.th1 * r2d,
            t.th2 * r2d, t.phi1 * r2d, t.phi2 * r2d, t.w1, t.w2, tw, (long)t.enc1, (long)t.enc2,
            (long)t.zero1, (long)t.zero2, t.homed ? "home OK" : "НЕ КАЛІБР.",
            stepper_counter_ok() ? "" : " (!PCNT)", (unsigned long)t.loop_us_max,

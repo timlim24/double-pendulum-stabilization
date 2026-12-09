@@ -10,6 +10,46 @@
 #define DP_SWING_CABLE_TAU 0.0f
 #endif
 
+#define DP_SWING_POINT_T_DEFINED
+#include "dp_swingup_ud.h"
+#ifndef DP_SWING_UD_CABLE_TAU
+#define DP_SWING_UD_CABLE_TAU 0.0f
+#endif
+
+#include "dp_swingup_du.h"
+#ifndef DP_SWING_DU_CABLE_TAU
+#define DP_SWING_DU_CABLE_TAU 0.0f
+#endif
+
+// Таблиця параметрів 3 нестійких рівноваг (0: ↑↑, 1: ↑↓, 2: ↓↑)
+typedef struct {
+  const dp_swing_point_t *pts;
+  int n;
+  float dt, T, cable_tau;
+  float s1, s2;
+  float catch_th1, catch_th2, catch_rel, catch_w1, catch_w2;
+  float fall_th1, fall_th2;
+  float catch_frac;
+  float k_lqr[DP_NK];
+} dp_mode_cfg_t;
+
+static const dp_mode_cfg_t s_modes[3] = {
+    [DP_MODE_UP_UP] = {s_dp_swing, DP_SWING_N, DP_SWING_DT, DP_SWING_T, DP_SWING_CABLE_TAU, 1.0f,
+                       1.0f, CATCH_TH1, CATCH_TH2, CATCH_REL, CATCH_W1, CATCH_W2, FALL_TH1, FALL_TH2,
+                       SWINGUP_CATCH_FRACTION, DP_LQR_K},
+    [DP_MODE_UP_DOWN] = {s_dp_swing_ud, DP_SWING_UD_N, DP_SWING_UD_DT, DP_SWING_UD_T,
+                         DP_SWING_UD_CABLE_TAU, 1.0f, -1.0f, CATCH_UD_TH1, CATCH_UD_TH2, -1.0f,
+                         CATCH_UD_W1, CATCH_UD_W2, FALL_UD_TH1, FALL_UD_TH2, 0.72f, DP_LQR_K_UD},
+    [DP_MODE_DOWN_UP] = {s_dp_swing_du, DP_SWING_DU_N, DP_SWING_DU_DT, DP_SWING_DU_T,
+                         DP_SWING_DU_CABLE_TAU, -1.0f, 1.0f, CATCH_DU_TH1, CATCH_DU_TH2,
+                         CATCH_DU_REL, CATCH_DU_W1, CATCH_DU_W2, FALL_DU_TH1, FALL_DU_TH2, 0.68f,
+                         DP_LQR_K_DU},
+};
+
+static const dp_mode_cfg_t *mode_cfg(dp_mode_t m) {
+  return ((unsigned)m < 3u) ? &s_modes[m] : &s_modes[DP_MODE_UP_UP];
+}
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -48,6 +88,8 @@ static void set_state(dp_t *c, dp_state_t s) {
   c->state = s;
   c->state_t = 0.0f;
   c->settle_t = 0.0f;
+  c->hand_hold_t = 0.0f;
+  c->hand_hold_mode = -1;
   switch (s) {
   case DP_ST_HOMING_SEEK:
     c->homing_start_x = c->x;
@@ -266,15 +308,38 @@ static float meas_beta(const dp_t *c, int32_t t2) {
   return (float)ENC2_DIR * (float)(t2 - c->enc2_zero) * ENC2_RAD_PER_TICK;
 }
 
-static float swing_lerp_a(float t_q) {
-  float s = clampf(t_q / DP_SWING_DT, 0.0f, (float)(DP_SWING_N - 1));
+static float swing_lerp_a(const dp_swing_point_t *pts, int n, float dt_s, float t_q) {
+  float s = clampf(t_q / dt_s, 0.0f, (float)(n - 1));
   int i = (int)s;
   float f = s - (float)i;
-  if (i >= DP_SWING_N - 1) {
-    i = DP_SWING_N - 2;
+  if (i >= n - 1) {
+    i = n - 2;
     f = 1.0f;
   }
-  return s_dp_swing[i].a + f * (s_dp_swing[i + 1].a - s_dp_swing[i].a);
+  return pts[i].a + f * (pts[i + 1].a - pts[i].a);
+}
+
+static void mode_dev(const dp_t *c, dp_mode_t m, float *d1, float *d2) {
+  if (m == DP_MODE_UP_DOWN) {
+    *d1 = c->th1;
+    *d2 = c->phi2;
+  } else if (m == DP_MODE_DOWN_UP) {
+    *d1 = c->phi1;
+    *d2 = c->th2;
+  } else {
+    *d1 = c->th1;
+    *d2 = c->th2;
+  }
+}
+
+static bool mode_match(const dp_t *c, dp_mode_t m, float eq_c) {
+  const dp_mode_cfg_t *mc = mode_cfg(m);
+  float d1, d2;
+  mode_dev(c, m, &d1, &d2);
+  bool twist_ok = (m == DP_MODE_DOWN_UP) ? hang_ok(c) : true;
+  bool rel_ok = (mc->catch_rel <= 0.0f) || (fabsf(wrap_pi(d2 - (d1 - eq_c))) < mc->catch_rel);
+  return twist_ok && fabsf(d1 - eq_c) < mc->catch_th1 && fabsf(d2) < mc->catch_th2 && rel_ok &&
+         fabsf(c->w1) < mc->catch_w1 && fabsf(c->w2) < mc->catch_w2;
 }
 
 // -----------------------------------------------------------------------------
@@ -381,6 +446,10 @@ void dp_init(dp_t *c, int32_t enc1_at_boot, int32_t enc2_at_boot) {
   c->sysid_buffer_free = true;
   c->catch_armed = true;
   c->swing_dir = 1.0f;
+  c->bal_mode = DP_MODE_UP_UP;
+  c->swing_mode = DP_MODE_UP_UP;
+  c->pending_mode = DP_MODE_UP_UP;
+  c->hand_hold_mode = -1;
   refresh_angles(c);
   set_state(c, DP_ST_HOMING_SEEK);
 }
@@ -436,8 +505,9 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     c->e_w1 = pw1 + (EST_BETA / dt) * r1;
     c->e_th2 = p2 + EST_ALPHA * r2;
     c->e_w2 = pw2 + (EST_BETA / dt) * r2;
-    sw_up = (c->state == DP_ST_SWINGUP) && (c->swing_t > EST_UP_FRACTION * DP_SWING_T) &&
-            (fabsf(c->e_th1) < EST_UP_TH1_MAX);
+    const dp_mode_cfg_t *mc_sw = mode_cfg(c->swing_mode);
+    sw_up = (c->state == DP_ST_SWINGUP) && (mc_sw->s1 > 0.0f) &&
+            (c->swing_t > EST_UP_FRACTION * mc_sw->T) && (fabsf(c->e_th1) < EST_UP_TH1_MAX);
     const float gamma =
         (c->state == DP_ST_SWINGUP) ? (sw_up ? EST_GAMMA_SWINGUP_UP : EST_GAMMA_SWINGUP) : EST_GAMMA;
     c->e_b1 = clampf(c->e_b1 + (gamma / (dt * dt)) * r1, -EST_BIAS_MAX, EST_BIAS_MAX);
@@ -445,15 +515,17 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     refresh_angles(c);
   }
 
-  // Компенсація моменту кабелю / зсуву нуля на ланці 1: θ1_eq = −τ1_hat / G1
+  // Компенсація моменту кабелю / зсуву нуля на ланці 1: θ1_eq = −s1·τ1_hat / G1
   if (sw_up) {
     float tau1_hat = DP_J1 * c->e_b1 + DP_C12 * cosf(c->e_th1 - c->e_th2) * c->e_b2;
     float w_bl = clampf((EST_UP_TH1_MAX - fabsf(c->e_th1)) / EST_UP_BLEND_RAD, 0.0f, 1.0f);
     float tgt = clampf(-TH1_EQ_SW_GAIN * tau1_hat / DP_G1, -TH1_EQ_MAX_RAD, TH1_EQ_MAX_RAD) * w_bl;
     c->th1_eq += clampf(tgt - c->th1_eq, -TH1_EQ_SW_SLEW * dt, TH1_EQ_SW_SLEW * dt);
   } else if (c->state == DP_ST_BALANCING) {
+    const dp_mode_cfg_t *mc_b = mode_cfg(c->bal_mode);
     float tau1_hat = DP_J1 * c->e_b1 + DP_C12 * cosf(c->e_th1 - c->e_th2) * c->e_b2;
-    float tgt = clampf(-TH1_EQ_BAL_GAIN * tau1_hat / DP_G1, -TH1_EQ_MAX_RAD, TH1_EQ_MAX_RAD);
+    float tgt = clampf(-mc_b->s1 * TH1_EQ_BAL_GAIN * tau1_hat / DP_G1, -TH1_EQ_MAX_RAD,
+                       TH1_EQ_MAX_RAD);
     c->th1_eq += clampf(tgt - c->th1_eq, -TH1_EQ_BAL_SLEW * dt, TH1_EQ_BAL_SLEW * dt);
   } else {
     c->th1_eq = 0.0f;
@@ -492,16 +564,31 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
   uint32_t cmd = in->cmd;
   if (cmd & DP_CMD_HOME) {
     c->pending_swingup = c->pending_sysid = false;
+    c->pending_mode = DP_MODE_DOWN_DOWN;
     set_state(c, DP_ST_HOMING_SEEK);
   }
   if (cmd & DP_CMD_ABORT) {
     c->pending_swingup = c->pending_sysid = false;
+    c->pending_mode = DP_MODE_DOWN_DOWN;
     if (c->state == DP_ST_BALANCING || c->state == DP_ST_SWINGUP || c->state == DP_ST_SYSID) {
       emit(out, DP_EV_ABORT_CMD, (float)c->state, 0, 0);
       drop_to_zeroing(c);
     } else if (c->state != DP_ST_HOMING_SEEK && c->state != DP_ST_HOMING_CENTER) {
       emit(out, DP_EV_ABORT_CMD, (float)c->state, 0, 0);
       set_state(c, DP_ST_STOPPING);
+    }
+  }
+  if (cmd & DP_CMD_MODE_DD) {
+    c->pending_swingup = c->pending_sysid = false;
+    c->pending_mode = DP_MODE_DOWN_DOWN;
+    if (c->state == DP_ST_BALANCING || c->state == DP_ST_SWINGUP || c->state == DP_ST_SYSID) {
+      emit(out, DP_EV_MODE_SET, (float)DP_MODE_DOWN_DOWN, 1.0f, 0);
+      drop_to_zeroing(c);
+    } else if (c->state == DP_ST_WAITING || c->state == DP_ST_ZEROING ||
+               c->state == DP_ST_STOPPING) {
+      emit(out, DP_EV_MODE_SET, (float)DP_MODE_DOWN_DOWN, 0.0f, 0);
+    } else {
+      emit(out, DP_EV_CMD_REJECTED, (float)DP_CMD_MODE_DD, (float)c->state, 0);
     }
   }
   if (cmd & DP_CMD_SET_CENTER) {
@@ -532,20 +619,52 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
       emit(out, DP_EV_CMD_REJECTED, (float)DP_CMD_FLIP_SIDE, (float)c->state, 0);
     }
   }
-  if (cmd & (DP_CMD_SWINGUP | DP_CMD_SYSID)) {
-    uint32_t which = (cmd & DP_CMD_SWINGUP) ? DP_CMD_SWINGUP : DP_CMD_SYSID;
-    bool twist_bad = which == DP_CMD_SWINGUP && (!hang_ok(c) || c->twist_fault);
-    if (c->homed && !twist_bad && (c->state == DP_ST_WAITING || c->state == DP_ST_ZEROING)) {
-      c->pending_swingup = (which == DP_CMD_SWINGUP);
-      c->pending_sysid = (which == DP_CMD_SYSID);
+  uint32_t sw_cmd = cmd & (DP_CMD_SWINGUP | DP_CMD_SWING_UD | DP_CMD_SWING_DU);
+  if (sw_cmd) {
+    dp_mode_t req = (sw_cmd & DP_CMD_SWING_UD) ? DP_MODE_UP_DOWN
+                    : ((sw_cmd & DP_CMD_SWING_DU) ? DP_MODE_DOWN_UP : DP_MODE_UP_UP);
+    if (mode_cfg(req)->n < 2) {
+      emit(out, DP_EV_CMD_REJECTED, (float)sw_cmd, (float)c->state, 0);
+    } else if (!c->homed || c->twist_fault) {
+      emit(out, DP_EV_CMD_REJECTED, (float)sw_cmd, (float)c->state, c->twist_fault ? 1.0f : 0.0f);
+    } else if (c->state == DP_ST_BALANCING && c->bal_mode == req) {
+      emit(out, DP_EV_MODE_SET, (float)req, 2.0f, 0);
+    } else if (c->state == DP_ST_SWINGUP && c->swing_mode == req) {
+      // вже виконується підйом у цей режим
+    } else if (c->state == DP_ST_BALANCING || c->state == DP_ST_SWINGUP) {
+      drop_to_zeroing(c);
+      c->pending_swingup = true;
+      c->pending_sysid = false;
+      c->pending_mode = req;
+      c->pending_t = 0.0f;
+      emit(out, DP_EV_MODE_SET, (float)req, 1.0f, 0);
+    } else if (c->state == DP_ST_WAITING || c->state == DP_ST_ZEROING) {
+      if (!hang_ok(c)) {
+        emit(out, DP_EV_CMD_REJECTED, (float)sw_cmd, (float)c->state, 1.0f);
+      } else {
+        c->pending_swingup = true;
+        c->pending_sysid = false;
+        c->pending_mode = req;
+        c->pending_t = 0.0f;
+        if (c->state == DP_ST_ZEROING)
+          emit(out, DP_EV_MODE_SET, (float)req, 1.0f, 0);
+      }
+    } else {
+      emit(out, DP_EV_CMD_REJECTED, (float)sw_cmd, (float)c->state, 0);
+    }
+  }
+  if (cmd & DP_CMD_SYSID) {
+    if (c->homed && (c->state == DP_ST_WAITING || c->state == DP_ST_ZEROING)) {
+      c->pending_swingup = false;
+      c->pending_sysid = true;
       c->pending_t = 0.0f;
     } else {
-      emit(out, DP_EV_CMD_REJECTED, (float)which, (float)c->state, twist_bad ? 1.0f : 0.0f);
+      emit(out, DP_EV_CMD_REJECTED, (float)DP_CMD_SYSID, (float)c->state, 0);
     }
   }
   if (c->pending_swingup || c->pending_sysid) {
     c->pending_t += dt;
-    if (c->pending_t > 20.0f)
+    if (c->pending_t > PENDING_TIMEOUT_S)
       c->pending_swingup = c->pending_sysid = false;
   }
 
@@ -560,27 +679,49 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     emit(out, DP_EV_TWIST_OK, c->th1 * 180.0f / PI_F, 0, 0);
   }
 
-  // ---- 5. Глобальне перехоплення вгорі (лише біля θ1 ≈ 0, не біля ±360°) ----
-  if (abs1 > CATCH_REARM_RAD || fabsf(c->th2) > 1.5f * CATCH_REARM_RAD)
+  // ---- 5. Глобальне перехоплення в рівновагу (↑↑ одразу, ↑↓ / ↓↑ з руки після HAND_ALT_HOLD_S) ----
+  float rd1, rd2;
+  mode_dev(c, c->bal_mode, &rd1, &rd2);
+  if (fabsf(rd1) > CATCH_REARM_RAD || fabsf(rd2) > 1.5f * CATCH_REARM_RAD)
     c->catch_armed = true;
-  // Подвійний маятник чутливий до нуля енкодерів: 1–2° між ланками LQR сприймає
-  // як "зламаний" маятник і розганяє візок. Тому ловимо лише після корекції нулів.
-  float eq_c = (c->state == DP_ST_SWINGUP) ? c->th1_eq : 0.0f;
-  bool catch_ok = c->catch_armed && c->homed && c->zero_valid &&
-                  fabsf(c->th1 - eq_c) < CATCH_TH1 && fabsf(c->th2) < CATCH_TH2 &&
-                  fabsf(wrap_pi(c->e_th2 - (c->e_th1 - eq_c))) < CATCH_REL &&
-                  fabsf(c->w1) < CATCH_W1 && fabsf(c->w2) < CATCH_W2;
-  // Наприкінці підйому візок рухається за планом; "візок майже стоїть" — лише
-  // для захоплення з руки (гасіння/очікування/зупинка).
-  bool catch_state =
-      ((c->state == DP_ST_ZEROING || c->state == DP_ST_WAITING || c->state == DP_ST_STOPPING) &&
-       fabsf(c->v) < CATCH_V && fabsf(c->x) < X_DOWN_LIMIT_M) ||
-      (c->state == DP_ST_SWINGUP && c->swing_t > SWINGUP_CATCH_FRACTION * DP_SWING_T &&
-       fabsf(c->x) < X_SWINGUP_CATCH_M &&
-       (c->swing_t > 0.95f * DP_SWING_T || fabsf(c->v) < SWINGUP_CATCH_V));
-  if (catch_ok && catch_state) {
-    emit(out, DP_EV_CATCH, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, c->x);
-    set_state(c, DP_ST_BALANCING);
+  bool can_catch = c->catch_armed && c->homed && c->zero_valid;
+  if (can_catch && c->state == DP_ST_SWINGUP) {
+    const dp_mode_cfg_t *mc = mode_cfg(c->swing_mode);
+    float eq_c = (mc->s1 > 0.0f) ? c->th1_eq : 0.0f;
+    bool catch_win = c->swing_t > mc->catch_frac * mc->T && fabsf(c->x) < X_SWINGUP_CATCH_M &&
+                     (c->swing_t > 0.95f * mc->T || fabsf(c->v) < SWINGUP_CATCH_V);
+    if (catch_win && mode_match(c, c->swing_mode, eq_c)) {
+      c->bal_mode = c->swing_mode;
+      emit(out, DP_EV_CATCH, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, c->x);
+      set_state(c, DP_ST_BALANCING);
+    }
+  } else if (can_catch &&
+             (c->state == DP_ST_ZEROING || c->state == DP_ST_WAITING || c->state == DP_ST_STOPPING) &&
+             !(c->pending_swingup || c->pending_sysid) && fabsf(c->v) < CATCH_V &&
+             fabsf(c->x) < X_DOWN_LIMIT_M) {
+    if (mode_match(c, DP_MODE_UP_UP, 0.0f)) {
+      c->bal_mode = DP_MODE_UP_UP;
+      emit(out, DP_EV_CATCH, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, c->x);
+      set_state(c, DP_ST_BALANCING);
+    } else {
+      int hm = mode_match(c, DP_MODE_UP_DOWN, 0.0f)
+                   ? DP_MODE_UP_DOWN
+                   : (mode_match(c, DP_MODE_DOWN_UP, 0.0f) ? DP_MODE_DOWN_UP : -1);
+      if (hm >= 0 && hm == c->hand_hold_mode) {
+        c->hand_hold_t += dt;
+        if (c->hand_hold_t >= HAND_ALT_HOLD_S) {
+          c->bal_mode = (dp_mode_t)hm;
+          emit(out, DP_EV_CATCH, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, c->x);
+          set_state(c, DP_ST_BALANCING);
+        }
+      } else {
+        c->hand_hold_mode = hm;
+        c->hand_hold_t = (hm >= 0) ? dt : 0.0f;
+      }
+    }
+  } else {
+    c->hand_hold_mode = -1;
+    c->hand_hold_t = 0.0f;
   }
 
   // ---- 6. Автомат станів ----
@@ -655,7 +796,9 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
           emit(out, DP_EV_CMD_REJECTED, (float)DP_CMD_SWINGUP, (float)c->state, 1.0f);
         } else {
           c->swing_dir = c->th1 >= 0.0f ? 1.0f : -1.0f;
-          emit(out, DP_EV_SWINGUP_START, DP_SWING_T, c->swing_dir, 0);
+          c->swing_mode = c->pending_mode;
+          emit(out, DP_EV_SWINGUP_START, mode_cfg(c->swing_mode)->T, c->swing_dir,
+               (float)c->swing_mode);
           set_state(c, DP_ST_SWINGUP);
         }
       } else {
@@ -672,22 +815,23 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     break;
 
   case DP_ST_SWINGUP: {
-    float s = c->swing_t / DP_SWING_DT;
+    const dp_mode_cfg_t *mc = mode_cfg(c->swing_mode);
+    float s = c->swing_t / mc->dt;
     int i = (int)s;
     float f = s - (float)i;
-    if (i >= DP_SWING_N - 1) {
-      i = DP_SWING_N - 2;
+    if (i >= mc->n - 1) {
+      i = mc->n - 2;
       f = 1.0f;
     }
-    const dp_swing_point_t *p0 = &s_dp_swing[i], *p1 = &s_dp_swing[i + 1];
+    const dp_swing_point_t *p0 = &mc->pts[i], *p1 = &mc->pts[i + 1];
     const float sg = c->swing_dir; // дзеркало: при старті з −180° усе з мінусом
 #define LERP(fld) (p0->fld + f * (p1->fld - p0->fld))
     float th1_r = LERP(th1);
     float eq_ref = 0.0f;
-    if (sw_up && fabsf(DP_SWING_CABLE_TAU) > 0.0f) {
+    if (sw_up && fabsf(mc->cable_tau) > 0.0f) {
       float w_bl = clampf((EST_UP_TH1_MAX - fabsf(c->e_th1)) / EST_UP_BLEND_RAD, 0.0f, 1.0f);
       float h_r = 0.5f * (1.0f + cosf(th1_r));
-      eq_ref = (-sg * DP_SWING_CABLE_TAU * h_r * h_r / DP_G1) * w_bl;
+      eq_ref = (-sg * mc->cable_tau * h_r * h_r / DP_G1) * w_bl;
     }
     float e[6];
     e[0] = c->x - sg * LERP(x);
@@ -696,7 +840,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     e[3] = c->v - sg * LERP(v);
     e[4] = c->w1 - sg * LERP(w1);
     e[5] = c->w2 - sg * LERP(w2);
-    a_cmd = sg * swing_lerp_a(c->swing_t + DP_TAU_ACT + 0.5f * dt);
+    a_cmd = sg * swing_lerp_a(mc->pts, mc->n, mc->dt, c->swing_t + DP_TAU_ACT + 0.5f * dt);
     for (int j = 0; j < 6; j++)
       a_cmd -= LERP(k[j]) * e[j];
 #undef LERP
@@ -719,7 +863,7 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
     } else if (abs1 > SWINGUP_TWIST_ABORT_RAD) {
       emit(out, DP_EV_SWINGUP_ABORT, 4.0f, c->swing_t, c->th1 * 180.0f / PI_F);
       drop_to_zeroing(c);
-    } else if (c->swing_t >= DP_SWING_T) {
+    } else if (c->swing_t >= mc->T) {
       emit(out, DP_EV_SWINGUP_END, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, 0);
       drop_to_zeroing(c);
     }
@@ -727,15 +871,20 @@ void dp_step(dp_t *c, const dp_input_t *in, dp_output_t *out) {
   }
 
   case DP_ST_BALANCING: {
+    const dp_mode_cfg_t *mc = mode_cfg(c->bal_mode);
+    const float *k_bal = (c->bal_mode == DP_MODE_UP_UP) ? c->gains.k : mc->k_lqr;
+    float d1, d2;
+    mode_dev(c, c->bal_mode, &d1, &d2);
     c->x_int = clampf(c->x_int + c->x * dt, -BALANCE_I_CLAMP, BALANCE_I_CLAMP);
-    const float s[DP_NK] = {c->x, c->th1 - c->th1_eq, c->th2, c->v, c->w1, c->w2, c->x_int};
+    const float s[DP_NK] = {c->x, d1 - c->th1_eq, d2, c->v, c->w1, c->w2, c->x_int};
     a_cmd = 0.0f;
     for (int j = 0; j < DP_NK; j++)
-      a_cmd -= c->gains.k[j] * s[j];
+      a_cmd -= k_bal[j] * s[j];
     a_cmd = clampf(a_cmd, -MAX_CART_ACCEL, MAX_CART_ACCEL);
     a_lim = MAX_CART_ACCEL;
     v_target = clampf(c->v + a_cmd * dt, -BALANCE_MAX_VELOCITY, BALANCE_MAX_VELOCITY);
-    if (abs1 > FALL_TH1 || fabsf(c->th2) > FALL_TH2) {
+    if ((c->bal_mode == DP_MODE_DOWN_UP && !hang_ok(c)) || fabsf(d1) > mc->fall_th1 ||
+        fabsf(d2) > mc->fall_th2) {
       emit(out, DP_EV_FALL, c->th1 * 180.0f / PI_F, c->th2 * 180.0f / PI_F, 0);
       drop_to_zeroing(c);
     } else if (fabsf(c->x) > X_SOFT_LIMIT_M - 0.005f) {
@@ -922,7 +1071,7 @@ const char *dp_state_name(dp_state_t s) {
   case DP_ST_ZEROING:
     return "ЗАНУЛЕННЯ ВНИЗУ";
   case DP_ST_WAITING:
-    return "ОЧІКУЄ 's'";
+    return "ОЧІКУЄ '1-4'";
   case DP_ST_SWINGUP:
     return "ПІДЙОМ";
   case DP_ST_BALANCING:
@@ -931,6 +1080,36 @@ const char *dp_state_name(dp_state_t s) {
     return "ЗУПИНКА";
   case DP_ST_SYSID:
     return "SYSID";
+  default:
+    return "?";
+  }
+}
+
+const char *dp_mode_name(dp_mode_t m) {
+  switch (m) {
+  case DP_MODE_UP_UP:
+    return "обидва вверх";
+  case DP_MODE_UP_DOWN:
+    return "1-й вверх, 2-й вниз";
+  case DP_MODE_DOWN_UP:
+    return "1-й вниз, 2-й вверх";
+  case DP_MODE_DOWN_DOWN:
+    return "обидва вниз";
+  default:
+    return "?";
+  }
+}
+
+const char *dp_mode_tag(dp_mode_t m) {
+  switch (m) {
+  case DP_MODE_UP_UP:
+    return "↑↑";
+  case DP_MODE_UP_DOWN:
+    return "↑↓";
+  case DP_MODE_DOWN_UP:
+    return "↓↑";
+  case DP_MODE_DOWN_DOWN:
+    return "↓↓";
   default:
     return "?";
   }
@@ -950,12 +1129,13 @@ int dp_event_format(const dp_event_t *e, char *buf, int n) {
   case DP_EV_CENTERED:
     return snprintf(buf, n, "Візок у центрі. Гасіння коливань...");
   case DP_EV_SETTLED:
-    return snprintf(buf, n, "Маятник спокійний внизу. Очікую команду [s] / [i].");
+    return snprintf(buf, n, "Маятник спокійний внизу. Очікую команду [1-4/s] / [i].");
   case DP_EV_DISTURBED:
     return snprintf(buf, n, "Порушення спокою (φ1 %+.1f°, φ2 %+.1f°). Гасіння...", e->a, e->b);
   case DP_EV_SWINGUP_START:
-    return snprintf(buf, n, "СТАРТ ПІДЙОМУ (траєкторія %.1f с + TVLQR, %s)", e->a,
-                    e->b > 0 ? "θ1: +180° → 0°" : "θ1: −180° → 0°, дзеркально");
+    return snprintf(buf, n, "СТАРТ ПІДЙОМУ %s [%s] (%.1f с + TVLQR, %s)",
+                    dp_mode_tag((dp_mode_t)(int)e->c), dp_mode_name((dp_mode_t)(int)e->c), e->a,
+                    e->b > 0 ? "θ1: +180°" : "θ1: −180°, дзеркально");
   case DP_EV_SWINGUP_ABORT:
     if (e->a == 1.0f)
       return snprintf(buf, n, "Підйом скасовано: X=%+.3f м за межею (t=%.2f с)", e->c, e->b);
@@ -1014,6 +1194,15 @@ int dp_event_format(const dp_event_t *e, char *buf, int n) {
                     (int)e->a);
   case DP_EV_SIDE_SET:
     return snprintf(buf, n, "Облік перекруту змінено: тепер θ1=%+.0f°", e->a);
+  case DP_EV_MODE_SET:
+    if ((int)e->b == 2)
+      return snprintf(buf, n, "Режим %s (%s) уже активний",
+                      dp_mode_tag((dp_mode_t)(int)e->a), dp_mode_name((dp_mode_t)(int)e->a));
+    if ((int)e->b == 1)
+      return snprintf(buf, n, "Перемикання режиму → %s (%s): гасіння перед запуском...",
+                      dp_mode_tag((dp_mode_t)(int)e->a), dp_mode_name((dp_mode_t)(int)e->a));
+    return snprintf(buf, n, "Режим: %s (%s)", dp_mode_tag((dp_mode_t)(int)e->a),
+                    dp_mode_name((dp_mode_t)(int)e->a));
   default:
     return snprintf(buf, n, "Подія %d", e->code);
   }

@@ -52,18 +52,29 @@ class SimulationManager:
         self.bench.plant.kick(dw1, dw2)
         self.events.append(f"Поштовх: Δω1 = {dw1:+.1f}, Δω2 = {dw2:+.1f} рад/с")
 
-    def hand_lift(self, via_left: bool) -> None:
+    def hand_lift(self, via_left: bool, mode: int = cl.MODE_UP_UP) -> None:
         """
-        Рука піднімає ланки вертикально вгору через лівий (−X) або правий (+X) бік.
+        Рука піднімає ланки в один із 3 нестійких режимів (↑↑, ↑↓, ↓↑).
         Через лівий бік θ1 зменшується (з +180° → 0°), через правий — зростає
         (з +180° → +360°: перекрут на межі, прошивка такий верх НЕ ловить).
         """
         pl = self.bench.plant.get()
-        th1 = pl["th1"]
+        th1, th2 = pl["th1"], pl["th2"]
+        if mode == cl.MODE_DOWN_UP:
+            tgt1 = math.pi + TWO_PI * round((th1 - math.pi) / TWO_PI)
+            tgt2 = TWO_PI * round(th2 / TWO_PI) + math.radians(0.7)
+            self.bench.hand_move(tgt1 + math.radians(0.4), tgt2, 1.4, hold=3.0)
+            self.events.append(f"Рука піднімає маятник у ↓↑: θ1={math.degrees(tgt1):+.0f}°, θ2→0°")
+            return
         tgt1 = TWO_PI * (math.floor(th1 / TWO_PI) if via_left else math.ceil(th1 / TWO_PI))
+        if mode == cl.MODE_UP_DOWN:
+            tgt2 = tgt1 + math.pi + TWO_PI * round((th2 - (tgt1 + math.pi)) / TWO_PI)
+            self.bench.hand_move(tgt1 + math.radians(0.8), tgt2 + math.radians(0.5), 1.6, hold=3.0)
+            self.events.append(f"Рука піднімає маятник у ↑↓: θ1 → {math.degrees(tgt1):+.0f}°, θ2 вниз")
+            return
         if abs(tgt1 - th1) < 0.3:  # уже вгорі
             return
-        tgt2 = tgt1 + TWO_PI * round((pl["th2"] - pl["th1"]) / TWO_PI) + math.radians(0.7)
+        tgt2 = tgt1 + TWO_PI * round((th2 - th1) / TWO_PI) + math.radians(0.7)
         self.bench.hand_move(tgt1 + math.radians(1.0), tgt2, 1.6)
         side = "лівий (−X)" if via_left else "правий (+X)"
         self.events.append(f"Рука піднімає маятник через {side} бік: θ1 → {math.degrees(tgt1):+.0f}°")

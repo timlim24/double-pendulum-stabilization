@@ -55,11 +55,29 @@ except ImportError:  # pragma: no cover
 try:
     from . import controller_lib as cl
     from .hwconfig import COMMON_DIR, HW
-    from .params import COULOMB_EPS, DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
+    from .params import (
+        COULOMB_EPS,
+        DPParams,
+        balance_gains,
+        balance_gains_mode,
+        dp_acc,
+        load_params,
+        terminal_cost_6state,
+        terminal_cost_6state_mode,
+    )
 except ImportError:
     import controller_lib as cl
     from hwconfig import COMMON_DIR, HW
-    from params import COULOMB_EPS, DPParams, balance_gains, dp_acc, load_params, terminal_cost_6state
+    from params import (
+        COULOMB_EPS,
+        DPParams,
+        balance_gains,
+        balance_gains_mode,
+        dp_acc,
+        load_params,
+        terminal_cost_6state,
+        terminal_cost_6state_mode,
+    )
 
 HERE = Path(__file__).resolve().parent
 NPZ_PATH = HERE / "swingup_trajectory.npz"
@@ -93,6 +111,51 @@ TVLQR_DISCRETIZATION = "expm"
 TV_Q = np.diag([350.0, 400.0, 400.0, 35.0, 10.0, 10.0])
 TV_R = np.array([[4.0]])
 
+MODE_SPECS = {
+    "up-up": {
+        "npz": HERE / "swingup_trajectory.npz",
+        "header": COMMON_DIR / "dp_swingup_trajectory.h",
+        "prefix": "DP_SWING",
+        "array": "s_dp_swing",
+        "s1": 1.0,
+        "s2": 1.0,
+        "th1_base": 0.0,
+        "th2_base": 0.0,
+        "cable_tau": CABLE_TAU,
+        "tv_q": TV_Q,
+        "tv_r": TV_R,
+        "catch_frac": HW["SWINGUP_CATCH_FRACTION"],
+    },
+    "up-down": {
+        "npz": HERE / "swingup_ud.npz",
+        "header": COMMON_DIR / "dp_swingup_ud.h",
+        "prefix": "DP_SWING_UD",
+        "array": "s_dp_swing_ud",
+        "s1": 1.0,
+        "s2": -1.0,
+        "th1_base": 0.0,
+        "th2_base": math.pi,
+        "cable_tau": CABLE_TAU,
+        "tv_q": np.diag([200.0, 400.0, 120.0, 25.0, 10.0, 4.0]),
+        "tv_r": np.array([[4.0]]),
+        "catch_frac": 0.72,
+    },
+    "down-up": {
+        "npz": HERE / "swingup_du.npz",
+        "header": COMMON_DIR / "dp_swingup_du.h",
+        "prefix": "DP_SWING_DU",
+        "array": "s_dp_swing_du",
+        "s1": -1.0,
+        "s2": 1.0,
+        "th1_base": math.pi,
+        "th2_base": 0.0,
+        "cable_tau": 0.0,
+        "tv_q": np.diag([250.0, 250.0, 450.0, 30.0, 8.0, 12.0]),
+        "tv_r": np.array([[4.0]]),
+        "catch_frac": 0.68,
+    },
+}
+
 
 def _cable_tau(th1, cos=np.cos, c_tau=CABLE_TAU):
     if c_tau == 0.0:
@@ -113,19 +176,27 @@ def _th1_eq_top(p: DPParams, c_tau=CABLE_TAU) -> float:
     return th1
 
 
-def _f_casadi(p: DPParams):
+def _mode_th1_end(p: DPParams, mode: str) -> float:
+    sp = MODE_SPECS[mode]
+    return _th1_eq_top(p, sp["cable_tau"]) if sp["s1"] > 0 else sp["th1_base"]
+
+
+def _f_casadi(p: DPParams, c_tau=CABLE_TAU, coulomb=COULOMB):
     s = ca.SX.sym("s", 7)
     j = ca.SX.sym("j")
+    tc = _cable_tau(s[1], ca.cos, c_tau) if c_tau != 0.0 else 0.0
     a1, a2 = dp_acc(
         p, s[1], s[2], s[4], s[5], s[6],
-        ca.sin, ca.cos, ca.tanh, coulomb=COULOMB, sqrt=ca.sqrt,
-        tau1=_cable_tau(s[1], ca.cos),
+        ca.sin, ca.cos, ca.tanh, coulomb=coulomb, sqrt=ca.sqrt,
+        tau1=tc,
     )
     return ca.Function("f", [s, j], [ca.vertcat(s[3], s[4], s[5], s[6], a1, a2, j)])
 
 
-def interp_guess(T, N, dt, xmax, vmax, amax, k_turn, seed):
-    """Плавна квінтична інтерполяція θ1: π→0, θ2: π→2πk із синусоїдальним розгойдуванням візка."""
+def interp_guess(T, N, dt, xmax, vmax, amax, k_turn, seed, th1_end=0.0, th2_end=None):
+    """Плавна квінтична інтерполяція θ1: π→th1_end, θ2: π→th2_end із розгойдуванням візка."""
+    if th2_end is None:
+        th2_end = 2.0 * np.pi * k_turn
     rng = np.random.default_rng(seed)
     u = np.linspace(0.0, 1.0, N + 1)
     sm = u ** 3 * (10.0 - 15.0 * u + 6.0 * u ** 2)
@@ -137,8 +208,8 @@ def interp_guess(T, N, dt, xmax, vmax, amax, k_turn, seed):
 
     Xg = np.zeros((7, N + 1))
     Xg[0] = np.clip(amp * np.sin(freq_m * np.pi * u + phase) * np.sin(np.pi * u), -xmax, xmax)
-    Xg[1] = np.pi * (1.0 - sm) + w1_bump * np.sin(np.pi * u)
-    Xg[2] = np.pi + (2.0 * np.pi * k_turn - np.pi) * sm + w2_bump * np.sin(2.0 * np.pi * u)
+    Xg[1] = np.pi + (th1_end - np.pi) * sm + w1_bump * np.sin(np.pi * u)
+    Xg[2] = np.pi + (th2_end - np.pi) * sm + w2_bump * np.sin(2.0 * np.pi * u)
     Xg[3] = np.clip(np.gradient(Xg[0], dt), -vmax, vmax)
     Xg[4] = np.gradient(Xg[1], dt)
     Xg[5] = np.gradient(Xg[2], dt)
@@ -174,8 +245,10 @@ def pump_guess(p: DPParams, T, N, dt, xmax, vmax, amax, seed):
     return np.array(S).T, np.array(U)[None]
 
 
-def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200):
-    f = _f_casadi(p)
+def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200,
+           mode="up-up", coulomb=COULOMB):
+    sp = MODE_SPECS[mode]
+    f = _f_casadi(p, c_tau=sp["cable_tau"], coulomb=coulomb)
     o = ca.Opti()
     X = o.variable(7, N + 1)
     U = o.variable(1, N)
@@ -190,7 +263,7 @@ def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200
     k4 = f_map(sk + dt * k3, jk)
     o.subject_to(X[:, 1:] == sk + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
 
-    th1_end = _th1_eq_top(p)
+    th1_end = _mode_th1_end(p, mode)
     o.subject_to(X[:, 0] == ca.DM([0, np.pi, np.pi, 0, 0, 0, 0]))
     if hard:
         o.subject_to(X[:, N] - ca.DM([0, th1_end, th2_end, 0, 0, 0, 0]) == 0)
@@ -208,7 +281,8 @@ def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200
         + W2_COST * ca.sumsqr(X[5, :])
     )
     if not hard:
-        term = ca.vertcat(X[0, N], X[1, N] - th1_end, ca.sin(X[2, N]), 1.0 - ca.cos(X[2, N]),
+        dth2 = X[2, N] - sp["th2_base"]
+        term = ca.vertcat(X[0, N], X[1, N] - th1_end, ca.sin(dth2), 1.0 - ca.cos(dth2),
                           X[3, N], X[4, N], X[5, N], X[6, N])
         cost = cost + W * ca.sumsqr(term)
     o.minimize(cost)
@@ -221,22 +295,41 @@ def _build(p, N, dt, hard, W, X0, U0, vmax, wrel_max, th2_end=0.0, max_iter=1200
 
 def solve_seed(args):
     """Один кандидат (окремий процес). Повертає dict з розв'язком або причиною невдачі."""
-    pdict, T, vmax, wrel_max, kind, k_turn, seed = args
+    pdict, T, vmax, wrel_max, kind, k_turn, seed, mode = args
     p = DPParams(**pdict)
+    sp = MODE_SPECS[mode]
+    th1_end = _mode_th1_end(p, mode)
+    th2_end = sp["th2_base"] + 2.0 * np.pi * k_turn
     N = int(round(T / OPT_DT))
     dt = T / N
     t0 = time.time()
     if kind == "interp":
-        Xg, Ug = interp_guess(T, N, dt, X_MAX, vmax, A_MAX, k_turn, seed)
+        Xg, Ug = interp_guess(T, N, dt, X_MAX, vmax, A_MAX, k_turn, seed,
+                              th1_end=th1_end, th2_end=th2_end)
     else:
         Xg, Ug = pump_guess(p, T, N, dt, X_MAX, vmax, A_MAX, seed)
 
     label = f"T={T:.1f} v≤{vmax:.2f} {kind}(k={k_turn:+d})#{seed}"
     try:
-        # Для interp спершу пробуємо прямий жорсткий розв'язок (сходиться за ~2–12 с)
-        if kind == "interp":
+        if mode != "up-up" and kind == "interp":
             try:
-                o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max, 2.0 * np.pi * k_turn, max_iter=900)
+                o1, X1, U1, _ = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max,
+                                       th2_end, max_iter=700, mode=mode, coulomb=False)
+                s1 = o1.solve()
+                S1, U1v = np.array(s1.value(X1)), np.atleast_2d(s1.value(U1))
+                o2, X2, U2, cost2 = _build(p, N, dt, True, 0.0, S1, U1v, vmax, wrel_max,
+                                           th2_end, max_iter=400, mode=mode, coulomb=True)
+                s2 = o2.solve()
+                return {"ok": True, "label": label, "seed": seed, "cost": float(s2.value(cost2)),
+                        "dt": dt, "S": np.array(s2.value(X2)), "U": np.atleast_1d(s2.value(U2)),
+                        "sec": time.time() - t0}
+            except RuntimeError:
+                pass
+        elif kind == "interp":
+            # Для interp спершу пробуємо прямий жорсткий розв'язок (сходиться за ~2–12 с)
+            try:
+                o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max,
+                                       th2_end, max_iter=900, mode=mode)
                 sol = o.solve()
                 S = np.array(sol.value(X))
                 return {"ok": True, "label": label, "seed": seed, "cost": float(sol.value(cost)),
@@ -244,35 +337,64 @@ def solve_seed(args):
             except RuntimeError:
                 pass
 
+        c_homo = False if mode != "up-up" else COULOMB
         for W in (10.0, 1e3, 1e5):
-            o, X, U, _ = _build(p, N, dt, False, W, Xg, Ug, vmax, wrel_max, max_iter=700)
+            o, X, U, _ = _build(p, N, dt, False, W, Xg, Ug, vmax, wrel_max,
+                                th2_end, max_iter=700, mode=mode, coulomb=c_homo)
             try:
                 sol = o.solve()
                 Xg, Ug = sol.value(X), np.atleast_2d(sol.value(U))
             except RuntimeError:
                 Xg, Ug = o.debug.value(X), np.atleast_2d(o.debug.value(U))
-        th2_end = 2.0 * np.pi * round(Xg[2, -1] / (2.0 * np.pi))
-        o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max, th2_end, max_iter=700)
+        th2_snap = sp["th2_base"] + 2.0 * np.pi * round((float(Xg[2, -1]) - sp["th2_base"]) / (2.0 * np.pi))
+        o, X, U, cost = _build(p, N, dt, True, 0.0, Xg, Ug, vmax, wrel_max,
+                               th2_snap, max_iter=700, mode=mode, coulomb=c_homo)
         sol = o.solve()
-        S = np.array(sol.value(X))
+        S, Uv = np.array(sol.value(X)), np.atleast_1d(sol.value(U))
+        if not c_homo and COULOMB:
+            o2, X2, U2, cost2 = _build(p, N, dt, True, 0.0, S, np.atleast_2d(Uv), vmax, wrel_max,
+                                       th2_snap, max_iter=400, mode=mode, coulomb=True)
+            sol2 = o2.solve()
+            S, Uv, cost = np.array(sol2.value(X2)), np.atleast_1d(sol2.value(U2)), cost2
+            sol = sol2
         return {"ok": True, "label": label, "seed": seed, "cost": float(sol.value(cost)),
-                "dt": dt, "S": S, "U": np.atleast_1d(sol.value(U)), "sec": time.time() - t0}
+                "dt": dt, "S": S, "U": Uv, "sec": time.time() - t0}
     except RuntimeError as e:
         return {"ok": False, "label": label, "seed": seed,
                 "err": str(e).splitlines()[0][:65], "sec": time.time() - t0}
 
 
-def build_jobs(pdict, T=None, seeds=None, wrel_max=W_REL_MAX):
+def build_jobs(pdict, T=None, seeds=None, wrel_max=W_REL_MAX, mode="up-up"):
     if T is not None:
         jobs = []
-        turns = (0, -1, 1)
+        turns = (0, -1, 1) if mode != "down-up" else (0, 1)
         for idx, s in enumerate(seeds):
-            kind = "interp" if idx % 4 != 3 else "pump"
-            kt = turns[idx % 3]
-            jobs.append((pdict, float(T), V_MAX, wrel_max, kind, kt, s))
+            kind = "interp" if (mode != "up-up" or idx % 4 != 3) else "pump"
+            kt = turns[idx % len(turns)]
+            jobs.append((pdict, float(T), V_MAX, wrel_max, kind, kt, s, mode))
         return jobs
 
-    if V_MAX > 0.60:  # пів-кроку (V_DRIVE = 0.95 м/с)
+    if mode == "up-down":
+        specs = [
+            (4.5, V_MAX, "interp", 0, 11), (4.5, V_MAX, "interp", -1, 12),
+            (4.5, V_MAX, "interp", 0, 13), (4.5, V_MAX, "interp", -1, 14),
+            (5.0, V_MAX, "interp", 0, 21), (5.0, V_MAX, "interp", 0, 22),
+            (5.0, V_MAX, "interp", -1, 23), (5.0, V_MAX, "interp", -1, 24),
+            (5.0, V_MAX, "interp", 1, 25), (5.0, V_MAX, "interp", 1, 26),
+            (5.5, 0.70, "interp", 0, 31), (5.5, 0.70, "interp", 0, 32),
+            (5.5, 0.70, "interp", -1, 33), (5.5, 0.70, "interp", -1, 34),
+            (5.5, 0.70, "interp", 1, 35), (5.5, 0.70, "interp", 1, 36),
+        ]
+    elif mode == "down-up":
+        specs = [
+            (3.5, V_MAX, "interp", 0, 11), (3.5, V_MAX, "interp", 0, 12),
+            (3.5, V_MAX, "interp", 1, 13), (3.5, V_MAX, "interp", 1, 14),
+            (4.0, V_MAX, "interp", 0, 21), (4.0, V_MAX, "interp", 0, 22),
+            (4.0, V_MAX, "interp", 1, 23), (4.0, V_MAX, "interp", 1, 24),
+            (4.5, 0.65, "interp", 0, 31), (4.5, 0.65, "interp", 0, 32),
+            (4.5, 0.65, "interp", 1, 33), (4.5, 0.65, "interp", 1, 34),
+        ]
+    elif V_MAX > 0.60:  # пів-кроку (V_DRIVE = 0.95 м/с)
         specs = [
             (4.5, V_MAX, "interp", 0, 11), (4.5, V_MAX, "interp", 0, 12),
             (4.5, V_MAX, "interp", -1, 13), (4.5, V_MAX, "interp", 1, 14),
@@ -293,14 +415,14 @@ def build_jobs(pdict, T=None, seeds=None, wrel_max=W_REL_MAX):
             (7.0, V_MAX, "interp", 0, 71), (7.0, V_MAX, "interp", -1, 72),
             (7.0, V_MAX, "interp", 1, 73), (7.0, V_MAX, "pump", 0, 74),
         ]
-    return [(pdict, t, vm, wrel_max, kd, kt, sd) for t, vm, kd, kt, sd in specs]
+    return [(pdict, t, vm, wrel_max, kd, kt, sd, mode) for t, vm, kd, kt, sd in specs]
 
 
-def optimize(p: DPParams, T=None, seeds=(1, 2, 3, 4, 5, 6), workers=None, verbose=True, wrel_max=W_REL_MAX):
+def optimize(p: DPParams, T=None, seeds=(1, 2, 3, 4, 5, 6), workers=None, verbose=True, wrel_max=W_REL_MAX, mode="up-up"):
     if ca is None:
         raise RuntimeError("casadi не встановлено: pip install casadi")
     pdict = asdict(p)
-    jobs = build_jobs(pdict, T=T, seeds=seeds, wrel_max=wrel_max)
+    jobs = build_jobs(pdict, T=T, seeds=seeds, wrel_max=wrel_max, mode=mode)
     workers = workers or min(len(jobs), os.cpu_count() or 1)
     found = []
     ctx = mp.get_context("fork") if hasattr(mp, "get_context") else None
@@ -431,12 +553,17 @@ def closed_loop_ok(
     th1_off_rad=0.0,
     beta_off_rad=0.0,
     a_cap=None,
-    cable_tau=CABLE_TAU,
+    cable_tau=None,
+    mode="up-up",
 ):
     """
     Повна перевірка підйому та утримання балансу (1.0 с) у замкненому контурі:
     C-модель стенду (dp_plant_sim.c) + контур 500 Гц, ідентичний dp_controller.c.
     """
+    sp = MODE_SPECS[mode]
+    if cable_tau is None:
+        cable_tau = sp["cable_tau"]
+    s1 = sp["s1"]
     rpt1 = HW["ENC1_RAD_PER_TICK"]
     rpt2 = HW["ENC2_RAD_PER_TICK"]
     enc1_dir = HW["ENC1_DIR"]
@@ -478,10 +605,20 @@ def closed_loop_ok(
     x_soft = HW["X_SOFT_LIMIT_M"]
     x_sw_catch = HW["X_SWINGUP_CATCH_M"]
     v_sw_catch = HW["SWINGUP_CATCH_V"]
-    catch_frac = HW["SWINGUP_CATCH_FRACTION"]
-    c_th1, c_th2, c_rel = HW["CATCH_TH1"], HW["CATCH_TH2"], HW["CATCH_REL"]
-    c_w1, c_w2 = HW["CATCH_W1"], HW["CATCH_W2"]
-    fall_th1, fall_th2 = HW["FALL_TH1"], HW["FALL_TH2"]
+    catch_frac = sp["catch_frac"]
+    if mode == "up-up":
+        c_th1, c_th2, c_rel = HW["CATCH_TH1"], HW["CATCH_TH2"], HW["CATCH_REL"]
+        c_w1, c_w2 = HW["CATCH_W1"], HW["CATCH_W2"]
+        fall_th1, fall_th2 = HW["FALL_TH1"], HW["FALL_TH2"]
+    elif mode == "up-down":
+        c_th1, c_th2, c_rel = HW["CATCH_UD_TH1"], HW["CATCH_UD_TH2"], None
+        c_w1, c_w2 = HW["CATCH_UD_W1"], HW["CATCH_UD_W2"]
+        fall_th1, fall_th2 = HW["FALL_UD_TH1"], HW["FALL_UD_TH2"]
+    else:
+        c_th1, c_th2, c_rel = HW["CATCH_DU_TH1"], HW["CATCH_DU_TH2"], HW["CATCH_DU_REL"]
+        c_w1, c_w2 = HW["CATCH_DU_W1"], HW["CATCH_DU_W2"]
+        fall_th1, fall_th2 = HW["FALL_DU_TH1"], HW["FALL_DU_TH2"]
+    hang_ok_rad = HW["HANG_OK_RAD"]
     max_e1, max_e2 = HW["SWINGUP_MAX_TH1_ERR"], HW["SWINGUP_MAX_TH2_ERR"]
     tw_abort = HW["SWINGUP_TWIST_ABORT_RAD"]
     i_clamp = HW["BALANCE_I_CLAMP"]
@@ -519,11 +656,12 @@ def closed_loop_ok(
         ew1 = pw1 + (est_b / dt) * r1
         eth2 = p2 + est_a * r2
         ew2 = pw2 + (est_b / dt) * r2
-        sw_up = (not balancing) and (swing_t > up_frac * T_sw) and (abs(eth1) < up_th1)
+        sw_up = (not balancing) and (s1 > 0.0) and (swing_t > up_frac * T_sw) and (abs(eth1) < up_th1)
         gam = est_g if balancing else (est_g_sw_up if sw_up else est_g_sw)
         eb1 = _clamp(eb1 + (gam / (dt * dt)) * r1, -est_bmax, est_bmax)
         eb2 = _clamp(eb2 + (gam / (dt * dt)) * r2, -est_bmax, est_bmax)
-        th2_w = _wrap_pi(eth2)
+        d1 = eth1 if s1 > 0.0 else _wrap_pi(eth1 + math.pi)
+        d2 = _wrap_pi(eth2) if sp["s2"] > 0.0 else _wrap_pi(eth2 + math.pi)
 
         if sw_up:
             tau1_hat = p_ctrl.J1 * eb1 + p_ctrl.c12 * math.cos(eth1 - eth2) * eb2
@@ -532,14 +670,16 @@ def closed_loop_ok(
             th1_eq += _clamp(tgt - th1_eq, -eq_sw_slew * dt, eq_sw_slew * dt)
         elif balancing:
             tau1_hat = p_ctrl.J1 * eb1 + p_ctrl.c12 * math.cos(eth1 - eth2) * eb2
-            tgt = _clamp(-eq_bal_gain * tau1_hat / p_ctrl.G1, -eq_max, eq_max)
+            tgt = _clamp(-s1 * eq_bal_gain * tau1_hat / p_ctrl.G1, -eq_max, eq_max)
             th1_eq += _clamp(tgt - th1_eq, -eq_bal_slew * dt, eq_bal_slew * dt)
         else:
             th1_eq = 0.0
 
         if not balancing and swing_t > catch_frac * T_sw:
-            if (abs(eth1 - th1_eq) < c_th1 and abs(th2_w) < c_th2
-                    and abs(_wrap_pi(eth2 - (eth1 - th1_eq))) < c_rel
+            eq_c = th1_eq if s1 > 0.0 else 0.0
+            hang_ok = True if s1 > 0.0 else (abs(abs(eth1) - math.pi) < hang_ok_rad)
+            rel_ok = True if c_rel is None else (abs(_wrap_pi(d2 - (d1 - eq_c))) < c_rel)
+            if (hang_ok and abs(d1 - eq_c) < c_th1 and abs(d2) < c_th2 and rel_ok
                     and abs(ew1) < c_w1 and abs(ew2) < c_w2
                     and abs(x_meas) < x_sw_catch
                     and (swing_t > 0.95 * T_sw or abs(v_cmd) < v_sw_catch)):
@@ -585,7 +725,7 @@ def closed_loop_ok(
         else:
             x_int = _clamp(x_int + x_meas * dt, -i_clamp, i_clamp)
             a_cmd = -(
-                float(K_bal[0]) * x_meas + float(K_bal[1]) * (eth1 - th1_eq) + float(K_bal[2]) * th2_w
+                float(K_bal[0]) * x_meas + float(K_bal[1]) * (d1 - th1_eq) + float(K_bal[2]) * d2
                 + float(K_bal[3]) * v_cmd + float(K_bal[4]) * ew1 + float(K_bal[5]) * ew2
                 + float(K_bal[6]) * x_int
             )
@@ -593,7 +733,8 @@ def closed_loop_ok(
             a_lim = bal_amax
             v_target = _clamp(v_cmd + a_cmd * dt, -bal_vmax, bal_vmax)
             lo, hi = -x_soft, x_soft
-            if abs(eth1) > fall_th1 or abs(th2_w) > fall_th2 or abs(x_meas) > x_soft - 0.005:
+            hang_bad = (s1 < 0.0) and (abs(abs(eth1) - math.pi) > hang_ok_rad)
+            if hang_bad or abs(d1) > fall_th1 or abs(d2) > fall_th2 or abs(x_meas) > x_soft - 0.005:
                 return False
             bal_steps += 1
             if bal_steps >= bal_need:
@@ -614,25 +755,28 @@ def closed_loop_ok(
     return False
 
 
-def robustness(p: DPParams, fine, dt, K_fine=None, return_failed=False, cable_tau=CABLE_TAU):
+def robustness(p: DPParams, fine, dt, K_fine=None, return_failed=False, cable_tau=None, mode="up-up"):
+    if cable_tau is None:
+        cable_tau = MODE_SPECS[mode]["cable_tau"]
     if K_fine is None:
-        K_fine = tvlqr(p, fine, dt)
-    K_bal = balance_gains(p, dt)
+        K_fine = tvlqr(p, fine, dt, mode=mode)
+    K_bal = balance_gains_mode(p, mode=mode, dt=dt)
     passed, failed = 0, []
     for name, spec in ROBUST_VARIANTS:
         q, opts = _perturb(p, spec)
-        if closed_loop_ok(q, fine, K_fine, dt, p, K_bal, cable_tau=cable_tau, **opts):
+        if closed_loop_ok(q, fine, K_fine, dt, p, K_bal, cable_tau=cable_tau, mode=mode, **opts):
             passed += 1
         else:
             failed.append(name)
     return (passed, failed) if return_failed else passed
 
 
-def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, replace=False):
+def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, replace=False, mode="up-up"):
     best = None
-    if NPZ_PATH.exists() and not replace:
+    npz_path = MODE_SPECS[mode]["npz"]
+    if npz_path.exists() and not replace:
         try:
-            d0 = np.load(NPZ_PATH)
+            d0 = np.load(npz_path)
             fine0 = d0["fine"]
             ct0 = float(d0["cable_tau"]) if "cable_tau" in d0 else 0.0
             wr0 = float(np.abs(fine0[5] - fine0[4]).max())
@@ -643,7 +787,7 @@ def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, r
                     print(f"  поточну траєкторію ігноровано (max|ω_rel|={wr0:.1f}>{wrel_max:.0f}, "
                           f"max|v|={vm0:.2f}>{V_MAX:.2f} або max|a|={am0:.2f}>{A_MAX:.2f})", flush=True)
             else:
-                score0, _ = robustness(p, fine0, ctrl_dt, return_failed=True, cable_tau=ct0)
+                score0, _ = robustness(p, fine0, ctrl_dt, return_failed=True, cable_tau=ct0, mode=mode)
                 if verbose:
                     print(f"  поточна траєкторія: надійність {score0}/{len(ROBUST_VARIANTS)}", flush=True)
                 best = ((score0, -round(wr0, 1), -round(am0, 1), -round(vm0, 2), 0.0), fine0, None)
@@ -651,8 +795,8 @@ def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, r
             best = None
 
     for r in found:
-        fine = resample_fine(p, r["dt"], r["S"], r["U"], ctrl_dt)
-        score, failed = robustness(p, fine, ctrl_dt, return_failed=True)
+        fine = resample_fine(p, r["dt"], r["S"], r["U"], ctrl_dt, mode=mode)
+        score, failed = robustness(p, fine, ctrl_dt, return_failed=True, mode=mode)
         wr_max = float(np.abs(fine[5] - fine[4]).max())
         a_max = float(np.abs(fine[6]).max())
         v_max = float(np.abs(fine[3]).max())
@@ -670,13 +814,15 @@ def pick_robust(p: DPParams, found, ctrl_dt, verbose=True, wrel_max=W_REL_MAX, r
     return best[1]
 
 
-def resample_fine(p: DPParams, opt_dt, S, U, fine_dt):
+def resample_fine(p: DPParams, opt_dt, S, U, fine_dt, mode="up-up"):
     """Ресемпл з кроком контуру (ривок ZOH, RK4, multiple shooting з вузлів)."""
     sub = int(round(opt_dt / fine_dt))
     h = opt_dt / sub
+    c_tau = MODE_SPECS[mode]["cable_tau"]
 
     def f(s, j):
-        a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], coulomb=COULOMB, tau1=_cable_tau(s[1], math.cos))
+        tc = _cable_tau(s[1], math.cos, c_tau) if c_tau != 0.0 else 0.0
+        a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], s[6], coulomb=COULOMB, tau1=tc)
         return np.array([s[3], s[4], s[5], s[6], a1, a2, j])
 
     out = np.zeros((7, len(U) * sub + 1))
@@ -693,15 +839,17 @@ def resample_fine(p: DPParams, opt_dt, S, U, fine_dt):
     return out
 
 
-def tvlqr(p: DPParams, ref, dt):
+def tvlqr(p: DPParams, ref, dt, mode="up-up"):
     """Дискретний TVLQR уздовж траєкторії (точна лінеаризація CasADi). K[k] — 6 коеф."""
+    sp = MODE_SPECS[mode]
     s = ca.SX.sym("s", 6)
     a = ca.SX.sym("a")
     # Без tanh у лінеаризації: поблизу ω1=0 похідна c1/ε ≈ 0.05 Н·м·с фальшиво "обіцяє" велике в'язке демпфування
     a1, a2 = dp_acc(p, s[1], s[2], s[4], s[5], a, ca.sin, ca.cos, ca.tanh, coulomb=False, sqrt=ca.sqrt)
     fc = ca.vertcat(s[3], s[4], s[5], a, a1, a2)
     jac = ca.Function("lin_ab", [s, a], [ca.jacobian(fc, s), ca.jacobian(fc, a)])
-    _, P = terminal_cost_6state(p, dt)
+    _, P = terminal_cost_6state_mode(p, dt, mode=mode)
+    tv_q, tv_r = sp["tv_q"], sp["tv_r"]
     n = ref.shape[1]
     K_all = np.zeros((n, 6))
     I6 = np.eye(6)
@@ -715,31 +863,38 @@ def tvlqr(p: DPParams, ref, dt):
         else:
             Ad = I6 + Ac * dt + Ac @ Ac * dt * dt / 2
             Bd = Bc * dt + Ac @ Bc * dt * dt / 2
-        K = np.linalg.solve(TV_R + Bd.T @ P @ Bd, Bd.T @ P @ Ad)
-        P = TV_Q + Ad.T @ P @ (Ad - Bd @ K)
+        K = np.linalg.solve(tv_r + Bd.T @ P @ Bd, Bd.T @ P @ Ad)
+        P = tv_q + Ad.T @ P @ (Ad - Bd @ K)
         P = 0.5 * (P + P.T)
         K_all[k] = K.ravel()
     return K_all
 
 
-def export_header(t, ref, K, path=HEADER_PATH):
+def export_header(t, ref, K, path=None, mode="up-up"):
+    sp = MODE_SPECS[mode]
+    path = path or sp["header"]
+    pfx = sp["prefix"]
+    arr = sp["array"]
+    c_tau = sp["cable_tau"]
     n = len(t)
     v_max_ref = float(np.abs(ref[3]).max())
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("// АВТОГЕНЕРОВАНО double_pendulum/mpc_generator.py — НЕ РЕДАГУВАТИ\n")
-        fh.write("// Підйом подвійного маятника + TVLQR: a = a_ref - K·(s - s_ref),\n")
+        fh.write(f"// Підйом подвійного маятника ({mode}) + TVLQR: a = a_ref - K·(s - s_ref),\n")
         fh.write("// s = [x, θ1, θ2, v, ω1, ω2]. Старт θ1 = θ2 = +180°; з −180° — дзеркально.\n")
         fh.write("#pragma once\n\n")
-        fh.write(f"#define DP_SWING_N {n}\n")
-        fh.write(f"#define DP_SWING_DT {STORE_DT:.4f}f\n")
-        fh.write(f"#define DP_SWING_T {t[-1]:.4f}f\n")
-        fh.write(f"#define DP_SWING_X_MAX {X_MAX:.3f}f\n")
-        fh.write(f"#define DP_SWING_V_MAX {v_max_ref:.3f}f\n")
-        fh.write(f"#define DP_SWING_A_MAX {A_MAX:.3f}f\n")
-        fh.write(f"#define DP_SWING_TH1_MAX {TH1_MAX:.3f}f\n")
-        fh.write(f"#define DP_SWING_CABLE_TAU {CABLE_TAU:.5f}f\n\n")
-        fh.write("typedef struct {\n  float x, th1, th2, v, w1, w2, a;\n  float k[6];\n} dp_swing_point_t;\n\n")
-        fh.write("static const dp_swing_point_t s_dp_swing[DP_SWING_N] = {\n")
+        fh.write(f"#define {pfx}_N {n}\n")
+        fh.write(f"#define {pfx}_DT {STORE_DT:.4f}f\n")
+        fh.write(f"#define {pfx}_T {t[-1]:.4f}f\n")
+        fh.write(f"#define {pfx}_X_MAX {X_MAX:.3f}f\n")
+        fh.write(f"#define {pfx}_V_MAX {v_max_ref:.3f}f\n")
+        fh.write(f"#define {pfx}_A_MAX {A_MAX:.3f}f\n")
+        fh.write(f"#define {pfx}_TH1_MAX {TH1_MAX:.3f}f\n")
+        fh.write(f"#define {pfx}_CABLE_TAU {c_tau:.5f}f\n\n")
+        fh.write("#ifndef DP_SWING_POINT_T_DEFINED\n#define DP_SWING_POINT_T_DEFINED\n")
+        fh.write("typedef struct {\n  float x, th1, th2, v, w1, w2, a;\n  float k[6];\n} dp_swing_point_t;\n")
+        fh.write("#endif\n\n")
+        fh.write(f"static const dp_swing_point_t {arr}[{pfx}_N] = {{\n")
         for i in range(n):
             x, th1, th2, v, w1, w2, a = ref[:, i]
             k = K[i]
@@ -750,15 +905,16 @@ def export_header(t, ref, K, path=HEADER_PATH):
         fh.write("};\n")
 
 
-def _print_summary(t, ref, K, score=None, failed=None):
+def _print_summary(t, ref, K, score=None, failed=None, mode="up-up"):
+    sp = MODE_SPECS[mode]
     end = ref[:, -1]
     vmax_ref = float(np.abs(ref[3]).max())
     khz = vmax_ref * HW["STEPS_PER_METER"] / 1000.0
-    turns = (end[2] - np.pi) / (2.0 * np.pi)
+    turns = (end[2] - sp["th2_base"]) / (2.0 * np.pi)
     flash_kb = len(t) * 13 * 4 / 1024.0
     if score is not None:
         f_txt = f" (впали: {', '.join(failed)})" if failed else " (усі пройдено!)"
-        print(f"Надійність (SIL, {len(ROBUST_VARIANTS)} збурених моделей): {score}/{len(ROBUST_VARIANTS)}{f_txt}")
+        print(f"[{mode}] Надійність (SIL, {len(ROBUST_VARIANTS)} збурених моделей): {score}/{len(ROBUST_VARIANTS)}{f_txt}")
     print(f"T={t[-1]:.2f} с ({len(t)} вузлів @ {1.0/STORE_DT:.0f} Гц, ~{flash_kb:.1f} КБ флешу)")
     print(f"max|x|={np.abs(ref[0]).max():.3f} м  max|v|={vmax_ref:.3f} м/с "
           f"(запас {V_DRIVE - vmax_ref:.2f} м/с, пік {khz:.1f} кГц)  max|a|={np.abs(ref[6]).max():.2f} м/с²")
@@ -770,11 +926,12 @@ def _print_summary(t, ref, K, score=None, failed=None):
     print(f"max|K| = {np.abs(K).max(axis=0).round(1)}")
 
 
-def warm_start(p: DPParams, verbose=True, wrel_max=W_REL_MAX):
+def warm_start(p: DPParams, verbose=True, wrel_max=W_REL_MAX, mode="up-up"):
     """Швидке (~0.5–2 с) уточнення збереженої траєкторії під оновлені параметри моделі."""
     if ca is None:
         raise RuntimeError("casadi не встановлено: pip install casadi")
-    fine0 = np.load(NPZ_PATH)["fine"]
+    sp = MODE_SPECS[mode]
+    fine0 = np.load(sp["npz"])["fine"]
     ctrl_dt = HW["CTRL_DT"]
     stride = max(1, int(round(OPT_DT / ctrl_dt)))
     if (fine0.shape[1] - 1) % stride != 0:
@@ -783,61 +940,65 @@ def warm_start(p: DPParams, verbose=True, wrel_max=W_REL_MAX):
     N = X0.shape[1] - 1
     dt = ((fine0.shape[1] - 1) * ctrl_dt) / N
     U0 = np.clip(np.diff(X0[6]) / dt, -J_MAX, J_MAX)[None]
-    th2_end = 2.0 * np.pi * round(float(X0[2, -1]) / (2.0 * np.pi))
+    th2_end = sp["th2_base"] + 2.0 * np.pi * round((float(X0[2, -1]) - sp["th2_base"]) / (2.0 * np.pi))
     t0 = time.time()
-    o, X, U, cost = _build(p, N, dt, True, 0.0, X0, U0, V_MAX, wrel_max, th2_end, max_iter=400)
+    o, X, U, cost = _build(p, N, dt, True, 0.0, X0, U0, V_MAX, wrel_max, th2_end, max_iter=400, mode=mode)
     sol = o.solve()
     S = np.array(sol.value(X))
     Uv = np.atleast_1d(sol.value(U))
     if verbose:
-        print(f"  warm-start T={N * dt:.2f} с: cost={float(sol.value(cost)):.2f}, "
+        print(f"  warm-start ({mode}) T={N * dt:.2f} с: cost={float(sol.value(cost)):.2f}, "
               f"max|ω_rel|={np.abs(S[5] - S[4]).max():.1f}, max|a|={np.abs(S[6]).max():.2f}, "
               f"max|v|={np.abs(S[3]).max():.2f}  [{time.time() - t0:.2f} с]", flush=True)
-    return resample_fine(p, dt, S, Uv, ctrl_dt)
+    return resample_fine(p, dt, S, Uv, ctrl_dt, mode=mode)
 
 
 def generate(p: DPParams = None, verbose=True, tvlqr_only=False, T=None, seeds=None,
-             workers=None, wrel_max=W_REL_MAX, replace=False, warm=False):
+             workers=None, wrel_max=W_REL_MAX, replace=False, warm=False, mode="up-up"):
     p = p or load_params()
     ctrl_dt = HW["CTRL_DT"]
+    sp = MODE_SPECS[mode]
     if tvlqr_only:
-        fine = np.load(NPZ_PATH)["fine"]
-        return _finish(p, fine, ctrl_dt, verbose)
+        fine = np.load(sp["npz"])["fine"]
+        return _finish(p, fine, ctrl_dt, verbose, mode=mode)
     if warm:
-        fine = warm_start(p, verbose=verbose, wrel_max=wrel_max)
-        return _finish(p, fine, ctrl_dt, verbose)
+        fine = warm_start(p, verbose=verbose, wrel_max=wrel_max, mode=mode)
+        return _finish(p, fine, ctrl_dt, verbose, mode=mode)
     seeds = seeds or tuple(range(1, 13))
     if verbose:
         print("=" * 74)
-        print("Оптимізація підйому ПОДВІЙНОГО маятника (CasADi/IPOPT + аеродинамічний опір)")
+        print(f"Оптимізація підйому ПОДВІЙНОГО маятника ({mode}) (CasADi/IPOPT + аеродинаміка)")
         print(f"Режим приводу: V_DRIVE={V_DRIVE:.2f} м/с, |x|≤{X_MAX} м, |v|≤{V_MAX} м/с, "
               f"|a|≤{A_MAX} м/с², |ω_rel|≤{wrel_max:.0f} рад/с, |θ1|≤{np.degrees(TH1_MAX):.0f}°")
         print("=" * 74)
-    found = optimize(p, T, seeds, workers, verbose, wrel_max=wrel_max)
+    found = optimize(p, T, seeds, workers, verbose, wrel_max=wrel_max, mode=mode)
     if verbose:
         print(f"Відбір за надійністю (повна SIL-симуляція на {len(ROBUST_VARIANTS)} збурених моделях) ...")
-    fine = pick_robust(p, found, ctrl_dt, verbose, wrel_max=wrel_max, replace=replace)
-    return _finish(p, fine, ctrl_dt, verbose)
+    fine = pick_robust(p, found, ctrl_dt, verbose, wrel_max=wrel_max, replace=replace, mode=mode)
+    return _finish(p, fine, ctrl_dt, verbose, mode=mode)
 
 
-def _finish(p, fine, ctrl_dt, verbose):
-    K_fine = tvlqr(p, fine, ctrl_dt)
+def _finish(p, fine, ctrl_dt, verbose, mode="up-up"):
+    sp = MODE_SPECS[mode]
+    K_fine = tvlqr(p, fine, ctrl_dt, mode=mode)
     step = max(1, int(round(STORE_DT / ctrl_dt)))
     idx = np.arange(0, fine.shape[1], step)
     t = idx * ctrl_dt
     ref = fine[:, idx]
     K = K_fine[idx]
-    np.savez_compressed(NPZ_PATH, t=t, ref=ref, K=K, fine=fine, cable_tau=np.float64(CABLE_TAU))
-    export_header(t, ref, K)
+    np.savez_compressed(sp["npz"], t=t, ref=ref, K=K, fine=fine, cable_tau=np.float64(sp["cable_tau"]))
+    export_header(t, ref, K, mode=mode)
     if verbose:
-        sc, failed = robustness(p, fine, ctrl_dt, K_fine=K_fine, return_failed=True)
-        print(f"✓ {NPZ_PATH}\n✓ {HEADER_PATH}")
-        _print_summary(t, ref, K, sc, failed)
+        sc, failed = robustness(p, fine, ctrl_dt, K_fine=K_fine, return_failed=True, mode=mode)
+        print(f"✓ {sp['npz']}\n✓ {sp['header']}")
+        _print_summary(t, ref, K, sc, failed, mode=mode)
     return t, ref, K
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", default="up-up", choices=[*MODE_SPECS, "all"],
+                    help="рівновага: up-up (↑↑), up-down (↑↓), down-up (↓↑), або all")
     ap.add_argument("--tvlqr-only", action="store_true", help="лише перерахувати TVLQR для збереженої траєкторії")
     ap.add_argument("--warm-start", action="store_true", help="швидкий (~1 с) перерахунок збереженої траєкторії під нову модель")
     ap.add_argument("--T", type=float, default=None, help=f"фіксована тривалість підйому, с (типово авто-мікс)")
@@ -847,15 +1008,18 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--check", action="store_true", help="лише оцінити надійність поточної траєкторії")
     a = ap.parse_args()
-    if a.check:
-        pc = load_params()
-        tr = np.load(NPZ_PATH)
-        fine = tr["fine"]
-        ct = float(tr["cable_tau"]) if "cable_tau" in tr else 0.0
-        K_fine = tvlqr(pc, fine, HW["CTRL_DT"])
-        sc, failed = robustness(pc, fine, HW["CTRL_DT"], K_fine=K_fine, return_failed=True, cable_tau=ct)
-        _print_summary(tr["t"], tr["ref"], tr["K"], sc, failed)
-        sys.exit(0)
-    generate(tvlqr_only=a.tvlqr_only, T=a.T, seeds=tuple(range(1, a.seeds + 1)),
-             workers=a.workers, wrel_max=a.wrel_max, replace=a.replace, warm=a.warm_start)
+    modes = list(MODE_SPECS) if a.mode == "all" else [a.mode]
+    for m in modes:
+        if a.check:
+            pc = load_params()
+            sp = MODE_SPECS[m]
+            tr = np.load(sp["npz"])
+            fine = tr["fine"]
+            ct = float(tr["cable_tau"]) if "cable_tau" in tr else 0.0
+            K_fine = tvlqr(pc, fine, HW["CTRL_DT"], mode=m)
+            sc, failed = robustness(pc, fine, HW["CTRL_DT"], K_fine=K_fine, return_failed=True, cable_tau=ct, mode=m)
+            _print_summary(tr["t"], tr["ref"], tr["K"], sc, failed, mode=m)
+        else:
+            generate(tvlqr_only=a.tvlqr_only, T=a.T, seeds=tuple(range(1, a.seeds + 1)),
+                     workers=a.workers, wrel_max=a.wrel_max, replace=a.replace, warm=a.warm_start, mode=m)
     sys.exit(0)
