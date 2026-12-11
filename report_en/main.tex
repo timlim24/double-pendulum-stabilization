@@ -1,0 +1,45 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+
+% Clickable links (loaded last); no coloured boxes so the IEEE look is kept.
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+
+% Placeholder marker for content that is still to be supplied (photo, video link).
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+
+\begin{document}
+
+% Each item of the mentor's plan lives in its own file under sections/.
+% A section that has been approved is not edited when later sections are written.
+\input{sections/00_title}
+\input{sections/00b_abstract}
+\input{sections/01_devices}
+\input{sections/02_plant}
+\input{sections/03_notation}
+\input{sections/04_dynamics}
+\input{sections/05_linearization}
+\input{sections/06_control_scheme}
+\input{sections/07_lqr}
+\input{sections/08_mpc}
+\input{sections/09_speed_bounds}
+\input{sections/11_problems_table}
+\input{sections/10_video}
+\input{sections/11_problems}
+\input{sections/11b_conclusion}
+\input{sections/12_thanks}
+
+% References stay last.
+\input{sections/99_references}
+
+\end{document}

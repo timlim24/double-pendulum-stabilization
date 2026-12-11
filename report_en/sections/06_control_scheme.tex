@@ -1,0 +1,98 @@
+% ---------------------------------------------------------------------------
+% 6. Control system: scheme, swing-up and balance, abbreviations
+% ---------------------------------------------------------------------------
+\section{Control System}
+\label{sec:control}
+
+The control system has two parts (Fig.~\ref{fig:control}). The part on the PC runs once,
+before the firmware is flashed: from the identified model it computes the swing-up plans and
+all controller gains and stores them as tables in the firmware. The part on the ESP32 runs
+every 2~ms: it estimates the state of the pendulum, computes the cart acceleration with one
+of two controllers, and sends it to the drive.
+
+\begin{figure*}[t]
+\centerline{\includegraphics[width=0.95\textwidth]{fig_control.pdf}}
+\caption{Control system. Top: offline computations on the PC. Bottom: the control loop on
+the ESP32. The estimated state is $\hat{\mathbf{s}}$, the target equilibrium $\mathbf{s}^*$.}
+\label{fig:control}
+\end{figure*}
+
+\subsection{Swing-Up: Offline Constrained NMPC + TVLQR}
+The swing-up uses a constrained nonlinear model predictive control (NMPC) problem that is
+solved \emph{once, offline on the PC}, not in every control cycle. Over the whole swing-up
+horizon it finds the cart motion that brings the pendulum from hanging at rest to the target
+equilibrium, using the full nonlinear model and respecting the limits of the rail, the cart
+speed and acceleration, and the cable twist. Solving this problem takes minutes on a PC,
+far more than the 2~ms of one control cycle on the ESP32.
+
+The result is a plan: the reference state $\mathbf{s}_{\mathrm{ref}}(t)$ and cart
+acceleration $a_{\mathrm{ref}}(t)$, stored every 2~ms. There is one plan for each unstable
+equilibrium: 5~s for $\uparrow\uparrow$ and $\uparrow\downarrow$ and 3.5~s for
+$\downarrow\uparrow$. Replaying a plan alone would not work: any small difference between the
+model and the real pendulum grows during the swing-up. The firmware therefore corrects the
+deviation from the plan at every step with a time-varying LQR (TVLQR),
+\begin{equation}
+a = a_{\mathrm{ref}}(t) - K(t)\,\big(\hat{\mathbf{s}}-\mathbf{s}_{\mathrm{ref}}(t)\big),
+\label{eq:tvlqr}
+\end{equation}
+where the gains $K(t)$ are computed on the PC along the plan, by solving the Riccati equation
+backward in time. On the ESP32 this costs only a table lookup and a few multiplications.
+
+\subsection{Balance: LQR}
+Near the target equilibrium the linear model of Section~\ref{sec:linear} is valid, and a
+constant-gain LQR holds the pendulum:
+\begin{equation}
+a = -K\,(\hat{\mathbf{s}}-\mathbf{s}^*).
+\label{eq:lqr_law}
+\end{equation}
+Each of the three unstable equilibria has its own gain vector $K$, computed on the PC from the
+Riccati equation. Besides the six states, $K$ also acts on the integral of the cart position,
+which brings the cart back to the center of the rail.
+
+\subsection{State Estimator}
+The encoders measure only the angles; the angular speeds are needed too. Taking the difference
+of two encoder readings 2~ms apart is too noisy, and a low-pass filter would delay the speeds.
+The estimator therefore predicts the angles and speeds for the next 2~ms from the model
+\eqref{eq:eom} and the known cart acceleration, and corrects the prediction with the new
+encoder readings. Both controllers use its output $\hat{\mathbf{s}}$.
+
+\subsection{Operating Sequence}
+After power-on the cart finds the left limit switch, which defines $x$, and moves to the
+center. The firmware then damps any motion of the hanging pendulum and waits for a command.
+On a command it starts the swing-up to the chosen equilibrium. Near the end of the plan,
+once the pendulum is close to the target and slow, the balancing LQR takes over. If a link
+falls too far from the target, the pendulum leaves the plan, or the cart comes too close to
+the end of the rail, the firmware switches straight back to damping at the bottom; if the
+cart touches a limit switch, it stops with a smooth ramp. To
+switch to another equilibrium, the pendulum is first brought down and then swung up with the
+corresponding plan.
+
+\subsection{Abbreviations}
+Table~\ref{tab:abbr} explains the abbreviations used in the report.
+
+\begin{table}[htbp]
+\caption{Abbreviations}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l p{6.0cm}}
+\toprule
+\textbf{Abbr.} & \textbf{Meaning} \\
+\midrule
+MPC & Model Predictive Control: control computed by optimizing the future motion of a model \\
+NMPC & Nonlinear MPC: MPC with the nonlinear model \\
+LQR & Linear-Quadratic Regulator: optimal state feedback for a linear model and a quadratic cost \\
+TVLQR & Time-Varying LQR: LQR with gains that change along a trajectory \\
+DARE & Discrete Algebraic Riccati Equation, solved to obtain the LQR gains \\
+IPOPT & Interior Point OPTimizer, the nonlinear optimization solver \\
+CasADi & software framework for nonlinear optimization and optimal control \\
+SysID & system identification: measuring the model parameters on the bench \\
+SIL & software-in-the-loop: the firmware code tested against a simulated plant \\
+RK4 & fourth-order Runge--Kutta integration method \\
+RMS & root mean square \\
+PCNT, LEDC & ESP32 pulse counter and PWM generator (Section~\ref{sec:devices}) \\
+\bottomrule
+\end{tabular}
+\label{tab:abbr}
+\end{center}
+\end{table}

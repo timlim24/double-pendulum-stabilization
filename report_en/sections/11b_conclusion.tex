@@ -1,0 +1,19 @@
+% ---------------------------------------------------------------------------
+% Conclusion
+% ---------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+
+We built a testbench in which an ESP32 and a stepper-driven cart swing a double
+inverted pendulum up from rest and balance it in all three unstable equilibria.
+The model is derived with the Lagrange method, with the cart acceleration as
+the input, and identified on the bench; it reproduces the measured angles
+within 0.16--0.55$^\circ$ RMS. The swing-up follows a plan computed once on
+the PC by constrained nonlinear optimization and is corrected in real time by
+TVLQR; the balance uses a discrete LQR obtained from the Riccati equation.
+The working sampling period of 2~ms lies at the useful lower limit and leaves
+a four-fold margin to the longest period at which the bench still balances.
+The model terms that made the swing-up work on the real bench were the torque
+of the encoder~2 cable, the drive lag and the air drag of the links.
+All firmware, models and tools are available in the project
+repository~\cite{ref_git}.

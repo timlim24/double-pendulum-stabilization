@@ -1,0 +1,80 @@
+% ---------------------------------------------------------------------------
+% 8. Swing-up: constrained NMPC problem and how it is solved
+% ---------------------------------------------------------------------------
+\section{Swing-Up: Constrained NMPC Problem}
+\label{sec:mpc}
+
+The swing-up plan is the solution of one constrained optimization problem over the whole
+swing-up, solved once on the PC (Section~\ref{sec:control}). This section gives the problem
+and the solution method.
+
+\subsection{Variables}
+The cart acceleration is added to the state, and its rate of change, the jerk $j=\dot a$, is
+the optimized input; this keeps the planned acceleration smooth. The swing-up time $T$ is split
+into $N$ steps of $\Delta t=0.02$~s ($T=5$~s, $N=250$ for up--up):
+\begin{equation}
+\begin{gathered}
+\mathbf{z}_k=[x,\theta_1,\theta_2,v,\omega_1,\omega_2,a]_k^\top,\quad k=0,\dots,N,\\
+j_k,\quad k=0,\dots,N-1 .
+\end{gathered}
+\label{eq:mpc_vars}
+\end{equation}
+
+\subsection{Problem}
+\begin{equation}
+\begin{aligned}
+\min_{\mathbf{z},\,j}\ \sum_{k}\Delta t\,\Big(&a_k^2 + 15\,x_k^2 + 0.05\,(\omega_{2,k}-\omega_{1,k})^2\\
+ &+ 0.05\,\omega_{2,k}^2 + 0.001\,j_k^2\Big)
+\end{aligned}
+\label{eq:mpc_cost}
+\end{equation}
+subject to, for all $k$:
+\begin{align}
+&\mathbf{z}_{k+1} = F_{\mathrm{RK4}}(\mathbf{z}_k, j_k), \label{eq:mpc_dyn}\\
+&\mathbf{z}_0 = [0,\ \pi,\ \pi,\ 0,\ 0,\ 0,\ 0]^\top, \label{eq:mpc_start}\\
+&\mathbf{z}_N = [0,\ \theta_1^*,\ \theta_2^*,\ 0,\ 0,\ 0,\ 0]^\top, \label{eq:mpc_end}\\
+&|x_k|\le0.25~\text{m},\qquad |v_k|\le0.77~\text{m/s}, \label{eq:mpc_box1}\\
+&|a_k|\le4.8~\text{m/s}^2,\qquad |j_k|\le150~\text{m/s}^3, \label{eq:mpc_box2}\\
+&|\theta_{1,k}|\le4.9~\text{rad}\ (281^\circ),\qquad |\omega_{2,k}-\omega_{1,k}|\le25~\text{rad/s}. \label{eq:mpc_box3}
+\end{align}
+
+The cost \eqref{eq:mpc_cost} asks for the smoothest cart motion (small $a$) that stays close to
+the center of the rail (small $x$) and does not spin link~2 more than necessary. The
+constraints mean:
+\begin{itemize}
+\item \eqref{eq:mpc_dyn}: the motion obeys the model \eqref{eq:eom} with $\dot a=j$, integrated over
+one step with the fourth-order Runge--Kutta method;
+\item \eqref{eq:mpc_start}: start with both links hanging at rest and the cart at the center;
+\item \eqref{eq:mpc_end}: end at rest in the target equilibrium. For up--up,
+$\theta_2^*=0$ and $\theta_1^*=-2.2^\circ$: link~1 ends slightly tilted, because there the cable
+torque is balanced by gravity;
+\item \eqref{eq:mpc_box1}--\eqref{eq:mpc_box2}: rail, cart speed, acceleration and jerk. They
+are set below the hardware limits ($\pm36.5$~cm, 0.95~m/s, 7.5~m/s$^2$) to leave a reserve
+for the TVLQR corrections;
+\item \eqref{eq:mpc_box3}: the cable twist of link~1 (construction limit $\pm360^\circ$) and the
+speed of link~2 relative to link~1.
+\end{itemize}
+
+\subsection{Solution Method}
+The problem is solved by direct multiple shooting: all $\mathbf{z}_k$ and $j_k$ (about 2000
+numbers) are unknowns, and \eqref{eq:mpc_dyn} ties neighboring steps together. This gives a
+nonlinear program with equality and inequality constraints, which is solved by the
+interior-point solver IPOPT~\cite{ref_ipopt} through CasADi~\cite{ref_casadi}. The problem is
+nonconvex, so it is solved from many different initial guesses and swing-up times. Each
+solution is resampled to 2~ms, its TVLQR gains are computed, and the firmware code is run
+against it in simulation on 30 deliberately perturbed models (gravity torques $\pm4\%$,
+inertias $\pm3\%$, friction $\times3$, air drag $\times0.5$--$2$, drive gain $\pm5\%$, drive lag 8~ms,
+belt backlash, encoder zero errors, weaker drive). The plan that succeeds on the most models is
+stored in the firmware.
+
+Fig.~\ref{fig:plan} shows the stored up--up plan. The cart swings the pendulum up in about
+4~s and uses the allowed limits: $|x|$ reaches 25~cm, $|a|$ 4.8~m/s$^2$ and $\theta_1$
+281$^\circ$. The plans for up--down and down--up come from the same problem with their own
+final state and a horizon of 5~s and 3.5~s.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=\columnwidth]{fig_plan.pdf}}
+\caption{Optimized up--up swing-up plan: cart position, link angles and cart acceleration.
+Dotted lines: the limits of \eqref{eq:mpc_box1}--\eqref{eq:mpc_box3}.}
+\label{fig:plan}
+\end{figure}

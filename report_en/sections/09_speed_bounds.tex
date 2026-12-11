@@ -1,0 +1,90 @@
+% ---------------------------------------------------------------------------
+% Plan item 8(9): lower and upper limits of the sampling period (LQR only)
+% ---------------------------------------------------------------------------
+\section{Sampling-Period Limits of the LQR Balance}
+\label{sec:speed}
+
+The balance controller runs with the sampling period $T_s=2$~ms (500~Hz).
+This section finds how much shorter and how much longer $T_s$ can be.
+Two versions of the controller are compared:
+\emph{standard}, where $K$ and the estimator are tuned for 2~ms and are simply
+run less often, and \emph{adapted}, where $K$ is recomputed from
+\eqref{eq:dare} for the new $T_s$ and the estimator gains are rescaled.
+
+\subsection{Lower Limit}
+
+Below some $T_s$ a faster loop gives no better balance. Three parts of the
+system set this limit:
+\begin{itemize}
+  \item \textbf{Encoders.} One count is $0.15^\circ$ (encoder~1) and
+    $0.045^\circ$ (encoder~2). During balance the links move so slowly that in
+    86--97\,\% of 2~ms cycles encoder~1 gives no new count. A shorter cycle
+    only adds empty readings, and a speed computed from two readings becomes
+    noisier, as $\sigma_\omega=\Delta\theta/(T_s\sqrt6)$: 0.53~rad/s for
+    link~1 at 2~ms. This is why the speeds come from the estimator.
+  \item \textbf{Motor and cart.} The cart follows a speed command with the
+    time constant $\tau_{\mathrm{act}}=4.72$~ms (Table~\ref{tab:identified}),
+    so commands that change faster than a few milliseconds are smoothed out
+    by the drive itself.
+  \item \textbf{Computation.} One control cycle takes 240~\textmu s on average
+    and 285~\textmu s at most, 12--14\,\% of 2~ms; the FreeRTOS tick is 1~ms.
+\end{itemize}
+Fig.~\ref{fig:speed}(a) shows the result in simulation: from 0.5 to 4~ms the
+cart position error stays the same (about 20~mm RMS), while the cart
+acceleration command becomes four times noisier when going from 2 to 0.5~ms.
+The useful lower limit is therefore $T_s\approx2$~ms.
+
+\subsection{Upper Limit}
+
+The upper limit is the longest $T_s$ at which the pendulum still balances.
+It was found in three ways: (i) from the linear model, as the largest $T_s$ at
+which all closed-loop eigenvalues of the discrete system stay inside the unit
+circle; (ii) in simulation that runs the same C code as the ESP32 on the
+nonlinear model, increasing $T_s$ until the pendulum falls within 12~s;
+(iii) on the bench, where the controller is run every $n$-th cycle
+($T_s=n\cdot2$~ms) and $n$ is increased until the pendulum falls. The
+results are in Table~\ref{tab:speed}.
+
+\begin{table}[!t]
+\caption{Largest Sampling Period $T_s$ that Still Balances [ms]}
+\label{tab:speed}
+\centering
+\footnotesize
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Controller & Method & ${\uparrow\uparrow}$ & ${\downarrow\uparrow}$ & ${\uparrow\downarrow}$ \\
+\midrule
+Standard & linear model & 15.5 & 22 & 24 \\
+         & simulation   & 16   & 22 & 28 \\
+         & bench        & 8    & 26 & 22 \\
+\midrule
+Adapted  & linear model & 59.5 & 95  & 115 \\
+         & simulation   & 63   & 106 & 123 \\
+         & bench        & 46   & $\geq$100 & $\geq$120 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_speed.pdf}
+\caption{Effect of the sampling period on the ${\uparrow\uparrow}$ balance.
+(a)~Simulation: below 2~ms the cart command only gets noisier.
+(b)~Bench: the cart moves more as $T_s$ grows, until the pendulum falls
+(standard at 10~ms, adapted at 50~ms). The dotted line marks the
+working $T_s=2$~ms.}
+\label{fig:speed}
+\end{figure}
+
+The ${\uparrow\uparrow}$ equilibrium is the hardest, because its unstable
+poles are the fastest (Table~\ref{tab:dynamics}). For it the standard
+controller balances on the bench up to 8~ms, and the adapted one up to 46~ms
+(Fig.~\ref{fig:speed}(b)). The bench limit of the standard controller is lower
+than the simulated one because the model does not capture every effect of
+the real drive. The ${\downarrow\uparrow}$ and ${\uparrow\downarrow}$
+equilibria are slower and allow much longer periods; with the adapted
+controller they were not lost up to the largest tested $T_s$.
+
+In summary, the useful sampling period of the LQR balance lies between
+about 2~ms and 8~ms for the standard controller; the working value of 2~ms
+is at the lower limit and leaves a four-fold margin to the upper one.

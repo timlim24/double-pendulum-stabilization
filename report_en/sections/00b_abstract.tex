@@ -1,0 +1,25 @@
+% ---------------------------------------------------------------------------
+% Abstract and index terms
+% ---------------------------------------------------------------------------
+\begin{abstract}
+We present a physical testbench that swings a double inverted pendulum up from rest and
+balances it in its three unstable equilibria: both links up, link~1 up with link~2 down,
+and link~1 down with link~2 up. A stepper motor moves the cart along a 0.845~m rail, two
+optical encoders (2400 and 8000 counts per revolution) measure the link angles, and an
+ESP32 runs the control loop at 500~Hz. The same C control code runs on the microcontroller
+and inside the PC simulator. The equations of motion are derived with the Lagrange method,
+with the cart acceleration as the input, and their parameters are identified on the bench:
+the model reproduces the measured link angles within 0.16--0.55\textdegree{} RMS. The
+swing-up follows a trajectory computed once on the PC by constrained nonlinear optimization
+(CasADi with IPOPT) and is tracked in real time by a time-varying LQR. Balancing uses a
+discrete LQR obtained from the Riccati equation. The bench performs autonomous swing-up and
+balance in all three equilibria. Sampling-rate experiments show that the balancing loop
+remains stable on the bench up to an 8~ms sample period with the standard estimator and up
+to 46~ms with an adapted estimator and gains, which places the 2~ms operating period well
+inside the stable range.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Double inverted pendulum, ESP32, stepper motor, system identification, LQR, TVLQR,
+trajectory optimization, sampling rate.
+\end{IEEEkeywords}

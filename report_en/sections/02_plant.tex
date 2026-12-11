@@ -1,0 +1,110 @@
+% ---------------------------------------------------------------------------
+% 2. Plant: photo, rail, links, stand
+% ---------------------------------------------------------------------------
+\section{Controlled Plant}
+\label{sec:plant}
+
+The controlled plant is a double pendulum mounted on the cart (Fig.~\ref{fig:photo}).
+Link~1 turns about the main pivot on the cart, and link~2 turns about the elbow at the end of
+link~1. Only the cart is actuated; both links swing freely. Fig.~\ref{fig:plant} shows the
+dimensions and Table~\ref{tab:plant} lists them.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=\columnwidth]{stand.jpg}}
+\caption{The double-pendulum testbench: the rail with the cart at the top of a 1~m frame,
+the stepper motor on the left, and the pendulum hanging below the cart.}
+\label{fig:photo}
+\end{figure}
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=\columnwidth]{fig_plant.pdf}}
+\caption{Side view of the plant to scale, with both links upright and the cart at the
+center of the rail.}
+\label{fig:plant}
+\end{figure}
+
+\subsection{Rail}
+The rail is mounted at the top of an aluminum frame, 1~m above the floor, so that both links
+can hang down and rotate freely below it. The two limit switches are 84.5~cm apart and the cart is 4.6~cm wide, so the center of the
+cart can travel 79.9~cm. The cart position $x$ is measured from the middle of the rail, so
+$x \in [-39.95, +39.95]$~cm. The firmware uses only part of this range
+(Table~\ref{tab:plant}) and keeps the remaining distance as a braking reserve, so that the cart
+can stop smoothly before it reaches a switch.
+
+\subsection{Links}
+Link~1 is 33~cm long and weighs 178~g together with encoder~2, which sits at its far end, in the elbow.
+The distance between its two axes (main pivot to elbow) is about 31~cm. Link~2 is 30~cm long
+and weighs 148~g. Link~2 can turn without limit, while link~1 is kept within $\pm360^\circ$
+of the upright position because of the encoder~2 cable.
+
+These masses and lengths give only a first estimate of the model. The controller uses model
+parameters that are identified on the bench from recorded motions, so the exact positions of
+the centers of mass and the moments of inertia do not have to be measured.
+
+\begin{table}[htbp]
+\caption{Plant Dimensions and Masses}
+\begin{center}
+\footnotesize
+\begin{tabular}{lr}
+\toprule
+\textbf{Quantity} & \textbf{Value} \\
+\midrule
+Distance between limit switches & 84.5 cm \\
+Cart width & 4.6 cm \\
+Cart travel (center of cart) & 79.9 cm ($\pm$39.95 cm) \\
+Height of the stand (rail above the floor) & 1 m \\
+\midrule
+\multicolumn{2}{l}{\textit{Rail range used by the firmware ($|x|$ at most)}} \\
+\quad balancing & 36.5 cm \\
+\quad swing-up (abort limit) & 37 cm \\
+\quad swing-up trajectory (planned) & 25 cm \\
+\quad damping at the bottom, identification & 20 cm \\
+\midrule
+Link 1: length / mass (with encoder 2) & 33 cm / 178 g \\
+Link 1: pivot-to-elbow distance & $\approx$31 cm \\
+Link 2: length / mass & 30 cm / 148 g \\
+Link 1 rotation range & $\pm360^\circ$ from upright \\
+Link 2 rotation range & unlimited \\
+\bottomrule
+\end{tabular}
+\label{tab:plant}
+\end{center}
+\end{table}
+
+\subsection{Equilibria and Natural Dynamics}
+The double pendulum has four equilibria. When both links hang down, the pendulum is stable.
+The other three are unstable, and the testbench balances all of them:
+\begin{itemize}
+\item \textbf{up--up} ($\uparrow\uparrow$): both links upright;
+\item \textbf{up--down} ($\uparrow\downarrow$): link~1 upright, link~2 hanging down;
+\item \textbf{down--up} ($\downarrow\uparrow$): link~1 hanging down, link~2 upright.
+\end{itemize}
+
+Table~\ref{tab:dynamics} gives the time scales of the identified plant. Hanging down, the
+pendulum has a slow mode in which both links swing together and a fast mode in which they
+swing in opposite directions. In each unstable equilibrium, a small deviation grows as
+$e^{\lambda t}$; the fastest growth is in the up--up position, where a deviation doubles every
+70~ms if nothing corrects it.
+
+\begin{table}[htbp]
+\caption{Natural Dynamics of the Identified Plant}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Hanging down (stable)} & \textbf{Frequency} & \textbf{Period} \\
+\midrule
+Slow mode (links in phase) & 0.72 Hz & 1.39 s \\
+Fast mode (links in antiphase) & 1.58 Hz & 0.63 s \\
+\midrule
+\textbf{Unstable equilibrium} & \textbf{Unstable poles $\lambda$} & \textbf{Doubling time} \\
+\midrule
+up--up ($\uparrow\uparrow$) & 9.93, 4.53 s$^{-1}$ & 70 ms \\
+up--down ($\uparrow\downarrow$) & 6.39 s$^{-1}$ & 108 ms \\
+down--up ($\downarrow\uparrow$) & 7.03 s$^{-1}$ & 99 ms \\
+\bottomrule
+\end{tabular}
+\label{tab:dynamics}
+\end{center}
+\end{table}

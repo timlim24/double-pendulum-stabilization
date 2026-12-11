@@ -1,0 +1,87 @@
+% ---------------------------------------------------------------------------
+% 5. Linearization: matrices A and B (up-up equilibrium only)
+% ---------------------------------------------------------------------------
+\section{Linearization: Matrices $A$ and $B$}
+\label{sec:linear}
+
+Near the upright position the angles are small, and the equations of motion can be
+simplified to a linear model
+\begin{equation}
+\dot{\mathbf{s}} = A\,\mathbf{s} + B\,a .
+\label{eq:linear}
+\end{equation}
+Matrix $A$ describes how the pendulum moves by itself, and $B$ how the cart acceleration moves
+it. The balancing controller is designed from this model. Below, $A$ and $B$ are derived for
+the up--up equilibrium: both links upright and at rest, cart at the center ($\mathbf{s}=\mathbf{0}$).
+
+\subsection{Simplification}
+For small angles $\sin\theta_i\approx\theta_i$ and $\cos\theta_i\approx\cos\Delta\approx1$.
+Terms with a product of two small quantities ($\omega_i^2$, $\omega_i|\omega_i|$) are
+negligible, and the small friction is left out. Equation~\eqref{eq:lagrange_result} becomes
+\begin{equation}
+M_0\begin{bmatrix}\ddot\theta_1\\ \ddot\theta_2\end{bmatrix}
+=\begin{bmatrix}G_1\theta_1\\ G_2\theta_2\end{bmatrix}
++\begin{bmatrix}\gamma_1\\ \gamma_2\end{bmatrix}a,
+\qquad
+M_0=\begin{bmatrix}J_1 & c_{12}\\ c_{12} & J_2\end{bmatrix}.
+\label{eq:linearized}
+\end{equation}
+
+\subsection{Matrices $A$ and $B$}
+Solving \eqref{eq:linearized} for the angular accelerations gives
+\begin{equation}
+\begin{bmatrix}\ddot\theta_1\\ \ddot\theta_2\end{bmatrix}
+=\underbrace{M_0^{-1}\begin{bmatrix}G_1&0\\0&G_2\end{bmatrix}}_{[a_{ij}]}
+\begin{bmatrix}\theta_1\\ \theta_2\end{bmatrix}
++\underbrace{M_0^{-1}\begin{bmatrix}\gamma_1\\ \gamma_2\end{bmatrix}}_{[b_i]}a .
+\label{eq:solved_linear}
+\end{equation}
+Each row of \eqref{eq:linear} gives the rate of change of one element of
+$\mathbf{s}=[x,\theta_1,\theta_2,v,\omega_1,\omega_2]^\top$, i.e.\ one element of
+$\dot{\mathbf{s}}=[\dot x,\dot\theta_1,\dot\theta_2,\dot v,\dot\omega_1,\dot\omega_2]^\top$.
+Rows 1--4 follow from the definitions $\dot x=v$, $\dot\theta_1=\omega_1$,
+$\dot\theta_2=\omega_2$ and $\dot v=a$. Rows 5--6 give $\dot\omega_1$ and $\dot\omega_2$, the
+angular accelerations; since $\dot\omega_i=\ddot\theta_i$, they are taken from
+\eqref{eq:solved_linear}:
+\begin{equation}
+A=\begin{bmatrix}
+0&0&0&1&0&0\\
+0&0&0&0&1&0\\
+0&0&0&0&0&1\\
+0&0&0&0&0&0\\
+0&a_{11}&a_{12}&0&0&0\\
+0&a_{21}&a_{22}&0&0&0
+\end{bmatrix},\qquad
+B=\begin{bmatrix}0\\0\\0\\1\\ b_1\\ b_2\end{bmatrix}.
+\label{eq:AB}
+\end{equation}
+With the identified parameters (Table~\ref{tab:identified}):
+\begin{equation}
+\setlength{\arraycolsep}{2.5pt}
+A=\begin{bmatrix}
+0&0&0&1&0&0\\
+0&0&0&0&1&0\\
+0&0&0&0&0&1\\
+0&0&0&0&0&0\\
+0&55.51&-22.13&0&-0.04&0\\
+0&-68.46&63.91&0&0.05&0
+\end{bmatrix},\quad
+B=\begin{bmatrix}0\\0\\0\\1\\ 3.49\\ -0.48\end{bmatrix}.
+\label{eq:AB_num}
+\end{equation}
+The two small entries $-0.04$ and $0.05$ come from the viscous friction in the main pivot,
+which is kept in the numerical matrix.
+
+The numbers have a direct meaning. In $A$, the entry 55.51 means that link~1, tilted by
+1~rad, falls further with an angular acceleration of 55.51~rad/s$^2$. In $B$, the entry 3.49
+means that accelerating the cart toward $+x$ turns link~1 toward $-x$, as with a broom balanced
+on a hand.
+
+\textbf{Check.} The eigenvalues of $A$ include $+9.93$ and $+4.53$~s$^{-1}$, the unstable poles
+of the up--up equilibrium in Table~\ref{tab:dynamics}. The controllability matrix
+$[B,\,AB,\,\dots,\,A^5B]$ has full rank~6, so the single input $a$ can steer all six states.
+
+\subsection{Other Equilibria}
+The up--down and down--up equilibria are linearized in the same way. For a link that hangs
+down, $\cos\theta_i\approx-1$, so the signs of $G_i$, $\gamma_i$ and $c_{12}$ change; the structure
+of $A$ and $B$ stays the same.

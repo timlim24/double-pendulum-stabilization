@@ -1,0 +1,106 @@
+% ---------------------------------------------------------------------------
+% 1. Devices: connections and characteristics
+% ---------------------------------------------------------------------------
+\section{Devices and Connections}
+\label{sec:devices}
+
+Fig.~\ref{fig:hardware} shows how the devices are connected and Table~\ref{tab:pins} lists
+the ESP32 pins. A stepper motor moves the cart through a toothed belt, two optical encoders
+measure the link angles, two limit switches mark the ends of the rail, and an ESP32
+microcontroller runs all control and talks to a PC over USB.
+
+\begin{figure*}[t]
+\centerline{\includegraphics[width=0.82\textwidth]{fig_hardware.pdf}}
+\caption{Devices of the testbench and their signal connections.}
+\label{fig:hardware}
+\end{figure*}
+
+\begin{table}[htbp]
+\caption{ESP32 Pin Assignment and Power}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lll}
+\toprule
+\textbf{Device} & \textbf{Signal} & \textbf{Connection} \\
+\midrule
+Encoder 1            & A / B          & GPIO 16 / 17, pull-up \\
+                     & VCC / GND      & 5 V (ESP32 VIN) / GND \\
+Encoder 2            & A / B          & GPIO 25 / 26, pull-up \\
+                     & VCC / GND+shield & 5 V (VIN) / GND \\
+                     & Z (index)      & not used \\
+Limit switches       & left / right   & GPIO 32 / 33, 0 V = pressed \\
+                     & VCC            & 3.3 V \\
+TB6560 driver        & PUL+ / DIR+ / ENA+ & GPIO 18 / 19 / 21 \\
+                     & PUL-- / DIR-- / ENA-- & GND \\
+                     & power          & 24 V bench supply \\
+                     & A$\pm$ / B$\pm$ & motor phases \\
+ESP32                & power, UART    & USB from the PC \\
+\bottomrule
+\end{tabular}
+\label{tab:pins}
+\end{center}
+\end{table}
+
+\subsection{Microcontroller}
+The controller is an ESP32 (two Xtensa cores at 240~MHz) programmed with ESP-IDF~\cite{ref_espidf}
+and FreeRTOS with a 1~kHz scheduler tick. The work is split between the cores and the ESP32
+hardware blocks, so the processor never handles individual pulses:
+\begin{itemize}
+\item \textbf{Core 1} runs only the control loop: every 2~ms (500~Hz) it reads the sensors,
+calls the control code and sets the motor speed. It has the highest priority and does no
+printing.
+\item \textbf{Core 0} handles the serial commands from the PC, telemetry, and the upload of
+experiment logs, which are recorded at 250~Hz into RAM during a run.
+\item \textbf{LEDC} (the PWM generator) produces the STEP pulses for the driver with a 12-bit
+timer, from 20~Hz to 15~kHz.
+\item \textbf{PCNT} (hardware pulse counters) decodes both encoders in quadrature, with
+glitch filters of 10~\textmu s and 5~\textmu s and overflow accumulation, and counts the
+STEP pulses actually sent to the driver, using the DIR level for the sign. The cart position
+is taken from this step count.
+\end{itemize}
+The limit switches are read every control cycle and debounced over 4 samples (8~ms).
+
+\subsection{Encoders}
+Table~\ref{tab:encoders} compares the two encoders. Encoder~1 sits in the main pivot on the
+cart and measures the angle of link~1. Encoder~2 (GTS06-OC-RAG2000Z1-2M) is mounted with its body on link~1 at the
+elbow, and link~2 is fixed to its shaft, so it measures the angle of link~2 \emph{relative}
+to link~1. Its cable runs along link~1 to the cart without a slip ring; the firmware therefore
+keeps link~1 within $\pm360^\circ$ of the upright position so that the cable does not twist
+beyond what the construction allows.
+
+\begin{table}[htbp]
+\caption{Encoder Characteristics}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{Encoder 1} & \textbf{Encoder 2} \\
+\midrule
+Model                  & LPD3806          & GTS06 \\
+Location               & main pivot (cart) & elbow (on link 1) \\
+Measures               & $\theta_1$       & $\theta_2-\theta_1$ \\
+Pulses per revolution  & 600              & 2000 \\
+Counts per revolution ($\times4$) & 2400  & 8000 \\
+Resolution             & 0.15$^\circ$     & 0.045$^\circ$ \\
+Output / supply        & open collector, 5 V & open collector, 5 V \\
+PCNT glitch filter     & 10 \textmu s     & 5 \textmu s \\
+\bottomrule
+\end{tabular}
+\label{tab:encoders}
+\end{center}
+\end{table}
+
+\subsection{Motor and Driver}
+The cart is driven by a NEMA~17 stepper motor (KS~42BYGHW811, $1.8^\circ$ per step, 2.5~A)
+through a toothed belt. A TB6560 driver, powered by a 24~V bench supply, turns the STEP/DIR
+signals into coil currents. The driver works in half-step mode, which gives
+13\,176 steps per meter of cart travel (76~\textmu m per step); this value is obtained by
+driving the cart between the two limit switches and counting the steps. A cart speed of
+1~m/s thus corresponds to about 13~kHz of STEP pulses.
+
+The controller outputs the desired cart acceleration. The firmware integrates it into a
+speed and converts the speed into a step frequency $f = |v| \cdot 13\,176$~Hz. The usable
+range is 25~Hz to 15~kHz (1.9~mm/s to 1.14~m/s); below 25~Hz the pulse generator is switched
+off. In software the speed is limited to 0.95~m/s and the acceleration to 7.5~m/s$^2$.

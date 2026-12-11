@@ -1,0 +1,96 @@
+% ---------------------------------------------------------------------------
+% 3. Mathematical description: notation
+% ---------------------------------------------------------------------------
+\section{Mathematical Description and Notation}
+\label{sec:notation}
+
+The position of the system is described by three coordinates (Fig.~\ref{fig:notation}): the
+cart position $x$ and the angles $\theta_1$, $\theta_2$ of the two links. Table~\ref{tab:notation}
+lists all symbols used in the model.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=\columnwidth]{fig_notation.pdf}}
+\caption{Coordinates and parameters of the double pendulum on the cart. Link~1 is black,
+link~2 is blue, and the orange dots are the centers of mass. Both angles are measured from
+the upward vertical, counterclockwise positive.}
+\label{fig:notation}
+\end{figure}
+
+\subsection{Input}
+A stepper motor moves the cart exactly by the commanded number of steps as long as it has
+enough torque. The cart acceleration $a=\ddot x$ is therefore treated as the control input:
+the cart follows the commanded motion, and only the response of the links to this motion has
+to be modeled. The cart mass and the belt force do not appear in the model.
+
+\subsection{Angles and State}
+Both angles are \emph{absolute}: each is measured from the upward vertical, and a positive
+angle means that the link leans toward $-x$ (counterclockwise in Fig.~\ref{fig:notation}).
+A link is upright at $\theta_i=0$ and hangs down at $\theta_i=\pm\pi$. Encoder~1 measures
+$\theta_1$ directly; encoder~2 measures the elbow angle $\theta_2-\theta_1$, so
+$\theta_2$ is obtained by adding the two readings. The angle $\theta_1$ is counted with full
+turns (it is not wrapped to $\pm\pi$), because the cable of encoder~2 limits link~1 to
+$|\theta_1|\le 2\pi$.
+
+The state vector and the input are
+\begin{equation}
+\mathbf{s}=\begin{bmatrix} x & \theta_1 & \theta_2 & v & \omega_1 & \omega_2 \end{bmatrix}^{\!\top},
+\qquad u = a,
+\label{eq:state}
+\end{equation}
+with $v=\dot x$, $\omega_1=\dot\theta_1$, $\omega_2=\dot\theta_2$. In these coordinates the three
+unstable equilibria are $(\theta_1,\theta_2)=(0,0)$ for $\uparrow\uparrow$, $(0,\pi)$ for
+$\uparrow\downarrow$ and $(\pi,0)$ for $\downarrow\uparrow$, each with the links at rest.
+
+\begin{table}[htbp]
+\caption{Notation}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{l p{4.7cm} l}
+\toprule
+\textbf{Symbol} & \textbf{Meaning} & \textbf{Unit} \\
+\midrule
+\multicolumn{3}{l}{\textit{Coordinates, state and input}} \\
+$x$, $v$ & cart position from the rail center ($+$ to the right), cart speed & m, m/s \\
+$a$ & cart acceleration, the control input & m/s$^2$ \\
+$\theta_1$, $\theta_2$ & absolute angles of links 1 and 2 from the upward vertical & rad \\
+$\omega_1$, $\omega_2$ & angular speeds of links 1 and 2 & rad/s \\
+$\mathbf{s}$ & state vector \eqref{eq:state} & --- \\
+$g$ & gravitational acceleration, 9.81 & m/s$^2$ \\
+\midrule
+\multicolumn{3}{l}{\textit{Geometry and masses}} \\
+$m_1$, $m_2$ & masses of links 1 and 2 ($m_1$ includes encoder 2) & kg \\
+$L_1$ & distance from the main pivot to the elbow & m \\
+$l_1$, $l_2$ & distance from the axis of a link to its center of mass & m \\
+$J_{1p}$, $J_{2p}$ & moment of inertia of a link about its own axis & kg$\,$m$^2$ \\
+\midrule
+\multicolumn{3}{l}{\textit{Lumped parameters (identified on the bench)}} \\
+$J_1$ & $J_{1p}+m_2L_1^2$: inertia of link 1 about the main pivot, with the mass of link 2 at the elbow & kg$\,$m$^2$ \\
+$J_2$ & $J_{2p}$: inertia of link 2 about the elbow & kg$\,$m$^2$ \\
+$c_{12}$ & $m_2L_1l_2$: inertial coupling of the links & kg$\,$m$^2$ \\
+$G_1$ & $(m_1l_1+m_2L_1)\,g$: maximum gravity torque on link 1 & N$\,$m \\
+$G_2$ & $m_2l_2\,g$: maximum gravity torque on link 2 & N$\,$m \\
+$\kappa$ & drive gain: ratio of the real to the commanded cart acceleration & --- \\
+$\gamma_i$ & $\kappa\,G_i/g$: torque on link $i$ per unit of cart acceleration & kg$\,$m \\
+\midrule
+\multicolumn{3}{l}{\textit{Losses, cable and drive}} \\
+$d_1$, $c_1$ & viscous / dry friction in the main pivot & N$\,$m$\,$s / N$\,$m \\
+$d_2$, $c_2$ & viscous / dry friction in the elbow (acts on $\omega_2-\omega_1$) & N$\,$m$\,$s / N$\,$m \\
+$q_1$, $q_2$ & quadratic air drag of the links & N$\,$m$\,$s$^2$ \\
+$\tau_c(\theta_1)$ & torque of the encoder-2 cable on link 1 & N$\,$m \\
+$\tau_{\mathrm{act}}$ & time constant of the drive (lag of the real cart speed behind the
+commanded one) & s \\
+\bottomrule
+\end{tabular}
+\label{tab:notation}
+\end{center}
+\end{table}
+
+\subsection{Lumped Parameters}
+The masses, lengths and moments of inertia enter the equations of motion only through the
+five combinations $J_1$, $J_2$, $c_{12}$, $G_1$, $G_2$ in Table~\ref{tab:notation}. These lumped
+parameters, together with $\kappa$, the loss coefficients and $\tau_{\mathrm{act}}$, are
+identified directly from motions recorded on the bench, so the centers of mass and the moments
+of inertia of the individual links never have to be measured. The factor $\kappa$ absorbs a
+possible error of the steps-per-meter calibration: the identified value is
+$\kappa=1.027$, i.e.\ the cart accelerates 2.7\% more than commanded.

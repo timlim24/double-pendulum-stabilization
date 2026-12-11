@@ -1,0 +1,62 @@
+% ---------------------------------------------------------------------------
+% Table of Section XI (problems). A page-wide table can only appear at the top
+% of a page after the one where it is defined, so it is input one section
+% earlier in main.tex to land on the same page as Section XI.
+% ---------------------------------------------------------------------------
+\begin{table*}[!t]
+\caption{Problems, Causes and Solutions (Biggest First)}
+\label{tab:problems}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}r >{\raggedright\arraybackslash}p{3.3cm} >{\raggedright\arraybackslash}p{5.6cm} >{\raggedright\arraybackslash}p{7.4cm}@{}}
+\toprule
+ & Problem & Cause & Solution \\
+\midrule
+1 & The simulation did not match the bench &
+  The cart was modeled through force and mass, but a stepper motor sets the
+  motion itself; plans made ``blind'' did not transfer to the bench &
+  Kinematic cart model with acceleration as input (Section~\ref{sec:dynamics}),
+  automatic parameter identification on the bench, TVLQR tracking of the plan \\
+2 & Swing-up failed on the bench although it worked in simulation &
+  Torque of the encoder~2 cable ($\approx0.032$~N$\cdot$m) shifted the
+  equilibrium of link~1; air drag and friction at high speed; drive lag of
+  4.7~ms; too aggressive plans (link~2 up to 40~rad/s) &
+  Cable, drag and friction added to the model and identified from swing-up
+  records; online estimate of the cable torque and shifted equilibrium of
+  link~1; feedforward ahead by $\tau_{\mathrm{act}}$; limit
+  $|\omega_2-\omega_1|\le25$~rad/s and selection of plans on 30 perturbed
+  models (Section~\ref{sec:mpc}) \\
+3 & The stand was not stiff enough &
+  Sharp cart motions shook the frame, so the pivot did not move exactly like
+  the cart &
+  The frame was reinforced \\
+4 & Twisting of the encoder~2 cable &
+  The cable goes to the cart without a slip ring, and the mechanics could not
+  be changed &
+  Link~1 angle counted with full turns and kept within $\pm360^\circ$: plans
+  limited to $|\theta_1|\le281^\circ$, a mirrored plan for the other side,
+  catch only near $0^\circ$, braking after $220^\circ$, blocking of further
+  motion \\
+5 & Cart was too slow, and froze at low speed &
+  With 1/8 microstepping the step rate limited the cart to $\approx0.68$~m/s;
+  the 10-bit LEDC could not make step rates below 76~Hz &
+  Half-step mode (limit 0.95~m/s) and 12-bit LEDC (down to 20~Hz) \\
+6 & Balance was sensitive to the encoder zero &
+  An error of 1--2$^\circ$ between the links was enough to lose the balance &
+  Automatic zero correction while the pendulum hangs at rest (keeping the
+  full turns); swing-up starts only after it; the estimator also tracks a
+  small zero offset \\
+7 & Damping at the bottom made the swinging stronger &
+  Wrong sign of encoder~2 &
+  The sign was checked on the bench and fixed in the configuration \\
+8 & The fast mode (links in opposite directions) was damped poorly &
+  The energy-based damping law hardly sees this mode &
+  Hybrid law: energy-based at large amplitudes, speed-based near the bottom \\
+9 & Narrow zone where LQR can catch the pendulum &
+  The drive saturates; LQR only works for small deviations &
+  Catch thresholds on link angles, link speeds and cart speed; an early
+  handover window at the end of the plan; retuned LQR weights \\
+\bottomrule
+\end{tabular}
+\end{table*}

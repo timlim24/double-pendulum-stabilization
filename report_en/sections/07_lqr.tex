@@ -1,0 +1,61 @@
+% ---------------------------------------------------------------------------
+% 7. LQR gain K from the Riccati equation
+% ---------------------------------------------------------------------------
+\section{LQR Gain from the Riccati Equation}
+\label{sec:lqr}
+
+The balancing controller is $a=-K\mathbf{s}$. The LQR chooses the gain $K$ that minimizes
+\begin{equation}
+J=\sum_{k=0}^{\infty}\big(\mathbf{s}_k^\top Q\,\mathbf{s}_k + R\,a_k^2\big),
+\label{eq:lqr_cost}
+\end{equation}
+where $Q$ sets how much the deviations of the state cost and $R$ how much the cart
+acceleration costs. We use
+\begin{equation*}
+Q=\mathrm{diag}(250,\,200,\,200,\,30,\,5,\,5,\,100),\qquad R=5 .
+\end{equation*}
+The first six weights belong to $x,\theta_1,\theta_2,v,\omega_1,\omega_2$. The seventh belongs to
+$\int x\,dt$, the accumulated cart offset, which is added to the state so that the controller
+returns the cart exactly to the center of the rail.
+
+The controller runs every 2~ms, so the matrices $A$, $B$ of \eqref{eq:AB_num} are first
+converted to their discrete form for one 2~ms step, $\mathbf{s}_{k+1}=A_d\mathbf{s}_k+B_da_k$.
+The gain then follows from the discrete algebraic Riccati equation (DARE):
+\begin{equation}
+P = A_d^\top P A_d - A_d^\top P B_d\,(R+B_d^\top P B_d)^{-1}B_d^\top P A_d + Q,
+\label{eq:dare}
+\end{equation}
+\begin{equation}
+K=(R+B_d^\top P B_d)^{-1}B_d^\top P A_d .
+\label{eq:lqr_gain}
+\end{equation}
+Equation \eqref{eq:dare} is solved for $P$ numerically on the PC (SciPy). For the up--up
+equilibrium,
+\begin{equation}
+K=[\,12.33,\ 137.49,\ -191.06,\ 12.20,\ 2.89,\ -24.78,\ 4.32\,]
+\label{eq:K_upup}
+\end{equation}
+for $[x,\theta_1,\theta_2,v,\omega_1,\omega_2,\int x\,dt]$. For example, a tilt of link~1 by
+$1^\circ$ alone gives a cart acceleration of $137.49\cdot0.0175\approx2.4$~m/s$^2$. All
+eigenvalues of the closed loop $A_d-B_dK$ lie inside the unit circle, so the loop is stable.
+
+The other two equilibria use the same procedure with their own $A$, $B$, $Q$ and $R$;
+Table~\ref{tab:lqr_gains} lists all three gains stored in the firmware.
+
+\begin{table}[htbp]
+\caption{LQR Gains for the Three Equilibria}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & $x$ & $\theta_1$ & $\theta_2$ & $v$ & $\omega_1$ & $\omega_2$ & $\int x$ \\
+\midrule
+$\uparrow\uparrow$   & 12.33 & 137.49 & $-$191.06 & 12.20 & 2.89 & $-$24.78 & 4.32 \\
+$\uparrow\downarrow$ & $-$10.56 & 60.16 & $-$16.68 & $-$8.62 & 8.35 & $-$1.02 & $-$4.38 \\
+$\downarrow\uparrow$ & $-$11.28 & $-$108.56 & 158.51 & $-$9.68 & $-$12.81 & 21.98 & $-$4.36 \\
+\bottomrule
+\end{tabular}
+\label{tab:lqr_gains}
+\end{center}
+\end{table}
